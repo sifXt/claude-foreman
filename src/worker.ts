@@ -1,5 +1,5 @@
 import { query, createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
-import type { Query, SDKUserMessage, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import path from "node:path";
 import { promises as fs } from "node:fs";
@@ -230,33 +230,11 @@ Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End w
     }
   }
 
-  // ---- canUseTool: snapshot before any write/edit, capture tool stream ----
-  const canUseTool = async (
-    toolName: string,
-    input: Record<string, unknown>
-  ): Promise<PermissionResult> => {
-    const summary = summarizeToolInput(toolName, input);
-    await postToolEvent(sessionId, worker.id, toolName, summary);
-
-    if (WRITE_TOOLS.has(toolName)) {
-      const fp = (input.file_path ?? input.path ?? input.notebook_path) as string | undefined;
-      const abs = fp ? resolveFilePath(workerCwd, fp) : null;
-      if (abs) {
-        const snap = await snapshotFile(abs, sessionSnapshotsDir);
-        if (snap) {
-          // Show path relative to cwd when inside it, absolute otherwise.
-          const rel = path.relative(workerCwd, abs);
-          const displayPath = rel.startsWith("..") ? abs : rel;
-          await postLog(sessionId, worker.id, `FILE: ${displayPath}`, "tool");
-          await postFileChange(sessionId, worker.id, displayPath, snap, workerCwd);
-        }
-      }
-    }
-    return { behavior: "allow", updatedInput: input };
-  };
-
   let finalText = "";
 
+  // File tracking and tool stream are captured from the tool_use blocks in the
+  // assistant message stream (which arrives before the tool executes), so we
+  // don't need canUseTool. permissionMode: acceptEdits auto-approves file edits.
   const q = query({
     prompt: promptStream(),
     options: {
@@ -272,8 +250,7 @@ Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End w
         "Bash", "Grep", "Glob", "WebFetch", "WebSearch"
       ],
       cwd: workerCwd,
-      permissionMode: "default",
-      canUseTool,
+      permissionMode: "acceptEdits",
       enableFileCheckpointing: true,
       ...(worker.model ? { model: worker.model } : {})
     }
@@ -295,8 +272,24 @@ Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End w
           if (block.type === "text") {
             await postLog(sessionId, worker.id, `ASSIST: ${block.text.slice(0, 600)}`, "assist");
           } else if (block.type === "tool_use") {
-            // tool_use also fires canUseTool above; this is the post-decision log.
-            // (skip duplicate stream emission — canUseTool already pushed it)
+            // tool_use arrives BEFORE the SDK executes the tool, so this is
+            // the correct moment to snapshot files (pre-edit state).
+            const input = (block.input ?? {}) as Record<string, unknown>;
+            const summary = summarizeToolInput(block.name, input);
+            await postToolEvent(sessionId, worker.id, block.name, summary);
+            if (WRITE_TOOLS.has(block.name)) {
+              const fp = (input.file_path ?? input.path ?? input.notebook_path) as string | undefined;
+              const abs = fp ? resolveFilePath(workerCwd, fp) : null;
+              if (abs) {
+                const snap = await snapshotFile(abs, sessionSnapshotsDir);
+                if (snap) {
+                  const rel = path.relative(workerCwd, abs);
+                  const displayPath = rel.startsWith("..") ? abs : rel;
+                  await postLog(sessionId, worker.id, `FILE: ${displayPath}`, "tool");
+                  await postFileChange(sessionId, worker.id, displayPath, snap, workerCwd);
+                }
+              }
+            }
           }
         }
       } else if (msg.type === "result") {
