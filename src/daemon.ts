@@ -244,6 +244,7 @@ export function startDaemon(): Promise<void> {
       if (!worker) return res.status(404).end();
       const patch = req.body as Partial<Worker>;
       Object.assign(worker, patch);
+      // Timestamps are set server-side so they are authoritative and included in broadcast.
       if (patch.status === "running" && !worker.startedAt) worker.startedAt = Date.now();
       if (
         (patch.status === "done" || patch.status === "failed" || patch.status === "aborted") &&
@@ -252,11 +253,17 @@ export function startDaemon(): Promise<void> {
         worker.finishedAt = Date.now();
       }
       worker.lastActivityAt = Date.now();
+      const broadcastPatch: Partial<Worker> = {
+        ...patch,
+        startedAt: worker.startedAt,
+        finishedAt: worker.finishedAt,
+        lastActivityAt: worker.lastActivityAt
+      };
       broadcastToBrowsers(state, {
         type: "worker_updated",
         sessionId: session.id,
         workerId: worker.id,
-        patch
+        patch: broadcastPatch
       });
       appendEvent(session.id, { type: "worker_updated", workerId: worker.id, patch });
       await persistSession(session);

@@ -247,6 +247,7 @@ Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End w
           // Show path relative to cwd when inside it, absolute otherwise.
           const rel = path.relative(workerCwd, abs);
           const displayPath = rel.startsWith("..") ? abs : rel;
+          await postLog(sessionId, worker.id, `FILE: ${displayPath}`, "tool");
           await postFileChange(sessionId, worker.id, displayPath, snap, workerCwd);
         }
       }
