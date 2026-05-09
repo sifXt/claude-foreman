@@ -1,0 +1,8 @@
+node_modules/
+sessions/
+*.log
+.DS_Store
+.daemon.pid
+.daemon.log
+.env
+.env.local

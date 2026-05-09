@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Claude Foreman — floor view</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23161b22'/%3E%3Ccircle cx='8' cy='8' r='3' fill='%2358a6ff'/%3E%3C/svg%3E" id="favicon" />
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c232c;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --red: #f85149;
+    --cyan: #76e3ea;
+    --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+    font-size: 13px;
+  }
+  body { display: grid; grid-template-columns: 280px 1fr; height: 100vh; }
+  aside { border-right: 1px solid var(--border); background: var(--panel); overflow-y: auto; display: flex; flex-direction: column; }
+  aside header {
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    font-weight: 600; color: var(--accent); font-size: 14px; letter-spacing: 0.5px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  aside header .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
+
+  .session-item { padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .session-item:hover { background: rgba(255,255,255,0.03); }
+  .session-item.active { background: rgba(88,166,255,0.08); border-left: 3px solid var(--accent); padding-left: 13px; }
+  .session-item .goal { color: var(--text); margin-bottom: 4px; line-height: 1.35; }
+  .session-item .meta { color: var(--muted); font-size: 11px; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; margin-right: 4px; text-transform: uppercase; }
+  .badge.running { background: rgba(118,227,234,0.15); color: var(--cyan); }
+  .badge.done { background: rgba(63,185,80,0.15); color: var(--green); }
+  .badge.failed { background: rgba(248,81,73,0.15); color: var(--red); }
+  .badge.aborted { background: rgba(248,81,73,0.10); color: var(--red); }
+  .badge.needs_input { background: rgba(210,153,34,0.18); color: var(--yellow); }
+  .badge.pending { background: rgba(139,148,158,0.15); color: var(--muted); }
+
+  main { overflow-y: auto; padding: 24px 28px; }
+  .empty { color: var(--muted); text-align: center; margin-top: 80px; }
+  .empty h1 { font-size: 18px; color: var(--text); margin-bottom: 8px; }
+
+  .session-header { margin-bottom: 16px; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .session-header h1 { margin: 0 0 4px 0; font-size: 16px; }
+  .session-header .meta { color: var(--muted); font-size: 12px; }
+  .session-header .actions { display: flex; gap: 8px; flex-shrink: 0; }
+  .btn {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); padding: 6px 12px; border-radius: 4px;
+    cursor: pointer; font-family: inherit; font-size: 12px;
+  }
+  .btn:hover { background: rgba(88,166,255,0.08); border-color: var(--accent); }
+  .btn.danger { color: var(--red); border-color: rgba(248,81,73,0.3); }
+  .btn.danger:hover { background: rgba(248,81,73,0.08); border-color: var(--red); }
+  .btn.warn { color: var(--yellow); border-color: rgba(210,153,34,0.3); }
+
+  .tabs {
+    display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+  }
+  .tab {
+    padding: 8px 14px; cursor: pointer; color: var(--muted);
+    border-bottom: 2px solid transparent; font-size: 12px; user-select: none;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+  .worker {
+    border: 1px solid var(--border); border-radius: 6px; margin-bottom: 14px;
+    background: var(--panel); overflow: hidden;
+  }
+  .worker-header { padding: 10px 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .worker-header .title { font-weight: 600; flex: 1; min-width: 200px; }
+  .worker-header .id { color: var(--muted); font-size: 11px; }
+  .worker-header .model { color: var(--purple); font-size: 11px; padding: 2px 6px; border: 1px solid rgba(188,140,255,0.3); border-radius: 3px; background: rgba(188,140,255,0.06); }
+  .worker-header .timer { color: var(--muted); font-size: 11px; min-width: 50px; text-align: right; font-variant-numeric: tabular-nums; }
+  .worker-header .heartbeat { color: var(--muted); font-size: 10px; opacity: 0.7; }
+
+  .worker-body { display: grid; grid-template-columns: 1fr 240px; gap: 0; }
+  .worker-log {
+    padding: 8px 14px; max-height: 280px; overflow-y: auto;
+    font-size: 11.5px; color: var(--muted); line-height: 1.5; border-right: 1px solid var(--border);
+  }
+  .worker-log .line { padding: 1px 0; word-break: break-word; white-space: pre-wrap; }
+  .worker-log .line.assist { color: var(--text); }
+  .worker-log .line.tool { color: var(--cyan); }
+  .worker-log .line.err { color: var(--red); }
+  .worker-log .line.inject { color: var(--purple); }
+  .worker-log .line.ask { color: var(--yellow); }
+  .worker-log .line.answer { color: var(--green); }
+
+  .tool-stream {
+    padding: 8px 12px; max-height: 280px; overflow-y: auto; font-size: 11px; line-height: 1.5;
+    background: rgba(118,227,234,0.03);
+  }
+  .tool-stream h5 { margin: 0 0 6px 0; font-size: 10px; color: var(--cyan); text-transform: uppercase; letter-spacing: 0.5px; }
+  .tool-stream .row { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tool-stream .row .name { color: var(--cyan); margin-right: 6px; }
+
+  .worker-footer { display: flex; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--border); background: var(--panel-2); align-items: center; }
+  .worker-footer textarea {
+    flex: 1; min-height: 32px; max-height: 120px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px;
+    padding: 6px 10px; font-family: inherit; font-size: 12px; resize: vertical;
+  }
+  .worker-footer .btn { padding: 6px 12px; font-size: 11px; }
+
+  .question {
+    margin-top: 14px; border: 1px solid var(--yellow); background: rgba(210,153,34,0.06);
+    border-radius: 6px; padding: 14px;
+  }
+  .question .who { color: var(--yellow); font-weight: 600; margin-bottom: 8px; }
+  .question .q { margin-bottom: 12px; line-height: 1.4; }
+  .question textarea {
+    width: 100%; min-height: 60px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px;
+    font-family: inherit; font-size: 13px; resize: vertical;
+  }
+  .question button {
+    margin-top: 8px; background: var(--yellow); color: var(--bg); border: 0;
+    padding: 6px 14px; border-radius: 4px; cursor: pointer; font-weight: 600; font-family: inherit;
+  }
+  .question button:hover { filter: brightness(1.1); }
+
+  .summary {
+    margin-top: 20px; border: 1px solid var(--green); background: rgba(63,185,80,0.05);
+    border-radius: 6px; padding: 16px; white-space: pre-wrap; line-height: 1.5;
+  }
+  .summary h3 { margin: 0 0 10px 0; color: var(--green); font-size: 13px; }
+
+  /* Files tab */
+  .files-toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; }
+  .files-toolbar .summary-line { color: var(--muted); font-size: 12px; flex: 1; }
+  .file-row {
+    display: grid; grid-template-columns: 1fr auto auto auto; gap: 12px;
+    padding: 8px 12px; border: 1px solid var(--border); border-radius: 4px;
+    margin-bottom: 6px; background: var(--panel); align-items: center;
+  }
+  .file-row.reverted { opacity: 0.5; }
+  .file-row .path { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  .file-row .stats { font-size: 11px; font-variant-numeric: tabular-nums; }
+  .file-row .stats .add { color: var(--green); }
+  .file-row .stats .del { color: var(--red); }
+  .file-row .workers { display: flex; gap: 4px; flex-wrap: wrap; }
+  .file-row .worker-tag {
+    font-size: 10px; padding: 2px 6px; border: 1px solid var(--border);
+    border-radius: 3px; color: var(--muted); background: var(--panel-2);
+  }
+
+  /* Plan tab */
+  .plan-card {
+    border: 1px solid var(--border); border-radius: 6px; padding: 14px;
+    margin-bottom: 12px; background: var(--panel);
+  }
+  .plan-card h3 { margin: 0 0 6px 0; font-size: 13px; }
+  .plan-card .meta { color: var(--muted); font-size: 11px; margin-bottom: 8px; }
+  .plan-card pre { white-space: pre-wrap; word-break: break-word; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+  /* hide scrollbar uglies */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 4px; }
+</style>
+</head>
+<body>
+<aside>
+  <header>
+    <span>FOREMAN · floor</span>
+    <span class="dot" id="health-dot" title="daemon healthy"></span>
+  </header>
+  <div id="sessions" style="flex:1; overflow-y: auto;"></div>
+</aside>
+<main id="main">
+  <div class="empty">
+    <h1>no active sessions</h1>
+    <div>run <code style="background:var(--panel);padding:2px 6px;border-radius:3px;">foreman "your task"</code> from any terminal</div>
+  </div>
+</main>
+
+<script>
+const state = {
+  sessions: new Map(),
+  activeId: null,
+  tab: "floor",            // floor | files | plan
+  scrollLockedToBottom: new Map(), // workerId -> boolean (true = follow tail)
+  notifPermissionAsked: false,
+  knownQuestionIds: new Set()
+};
+
+function fmtTime(ms) {
+  if (!ms) return "";
+  return new Date(ms).toLocaleTimeString();
+}
+function fmtDuration(start, end) {
+  if (!start) return "—";
+  const total = Math.floor(((end || Date.now()) - start) / 1000);
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}m ${s}s`;
+}
+function fmtAgo(ts) {
+  if (!ts) return "";
+  const sec = Math.floor((Date.now() - ts) / 1000);
+  if (sec < 5) return "just now";
+  if (sec < 60) return sec + "s ago";
+  return Math.floor(sec / 60) + "m ago";
+}
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+}
+
+/* ------------ rendering ------------ */
+
+function renderSidebar() {
+  const el = document.getElementById("sessions");
+  const arr = Array.from(state.sessions.values()).sort((a, b) => b.startedAt - a.startedAt);
+  if (arr.length === 0) { el.innerHTML = ""; return; }
+  el.innerHTML = arr.map(s => {
+    const cls = s.id === state.activeId ? "session-item active" : "session-item";
+    const pendingQ = (s.questions || []).length;
+    return `<div class="${cls}" onclick="selectSession('${s.id}')">
+      <div class="goal">${escapeHtml(s.parentGoal || "(no goal)")}</div>
+      <div class="meta">
+        <span class="badge ${s.status}">${s.status}</span>
+        ${pendingQ ? `<span class="badge needs_input">${pendingQ} ASK</span>` : ""}
+        ${s.workers.length} workers · ${fmtTime(s.startedAt)}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderMain() {
+  const main = document.getElementById("main");
+  const s = state.sessions.get(state.activeId);
+  if (!s) {
+    main.innerHTML = `<div class="empty"><h1>no active sessions</h1>
+      <div>run <code style="background:var(--panel);padding:2px 6px;border-radius:3px;">foreman "your task"</code> from any terminal</div></div>`;
+    return;
+  }
+
+  const isLive = s.status === "running" || s.status === "planning";
+  const exitLabel = isLive ? "Exit (abort + close daemon)" : "Close daemon";
+
+  const headerHtml = `
+    <div class="session-header">
+      <div>
+        <h1>${escapeHtml(s.parentGoal)}</h1>
+        <div class="meta">
+          ${s.id} · ${escapeHtml(s.cwd)} · started ${fmtTime(s.startedAt)} ·
+          <span class="badge ${s.status}">${s.status}</span>
+          ${s.finishedAt ? ` · took ${fmtDuration(s.startedAt, s.finishedAt)}` : ""}
+        </div>
+      </div>
+      <div class="actions">
+        ${isLive ? `<button class="btn warn" onclick="abortSession('${s.id}')">Abort session</button>` : ""}
+        <button class="btn danger" onclick="exitDaemon()">${escapeHtml(exitLabel)}</button>
+      </div>
+    </div>
+    <div class="tabs">
+      <div class="tab ${state.tab==='floor'?'active':''}" onclick="setTab('floor')">Floor (${s.workers.length})</div>
+      <div class="tab ${state.tab==='files'?'active':''}" onclick="setTab('files')">Files (${(s.files||[]).filter(f=>!f.reverted).length})</div>
+      <div class="tab ${state.tab==='plan'?'active':''}" onclick="setTab('plan')">Plan</div>
+    </div>
+  `;
+
+  let body = "";
+  if (state.tab === "floor") body = renderFloor(s);
+  else if (state.tab === "files") body = renderFiles(s);
+  else if (state.tab === "plan") body = renderPlan(s);
+
+  main.innerHTML = headerHtml + body;
+
+  // Auto-scroll: keep each worker-log pinned to bottom unless user scrolled up.
+  if (state.tab === "floor") {
+    document.querySelectorAll(".worker-log[data-wid]").forEach((el) => {
+      const wid = el.getAttribute("data-wid");
+      const locked = state.scrollLockedToBottom.get(wid) !== false;
+      if (locked) el.scrollTop = el.scrollHeight;
+      el.onscroll = () => {
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 10;
+        state.scrollLockedToBottom.set(wid, atBottom);
+      };
+    });
+    document.querySelectorAll(".tool-stream[data-wid]").forEach((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+  }
+}
+
+function renderFloor(s) {
+  const workersHtml = s.workers.map(w => {
+    const elapsed = fmtDuration(w.startedAt, w.finishedAt);
+    const heartbeat = (w.status === "running" && w.lastActivityAt)
+      ? `<span class="heartbeat">last activity ${fmtAgo(w.lastActivityAt)}</span>` : "";
+    const logs = (w.log || []).slice(-80).map(e => {
+      const cls = e.kind || (e.text.startsWith("TOOL:") ? "tool" : e.text.startsWith("ERROR:") ? "err" :
+                  e.text.startsWith("ASSIST:") ? "assist" : e.text.startsWith("INJECT:") ? "inject" :
+                  e.text.startsWith("ASK:") ? "ask" : e.text.startsWith("ANSWER:") ? "answer" : "");
+      return `<div class="line ${cls}">${escapeHtml(e.text)}</div>`;
+    }).join("");
+    const tools = (w.toolStream || []).slice(-40).map(ev =>
+      `<div class="row"><span class="name">${escapeHtml(ev.name)}</span>${escapeHtml(ev.summary)}</div>`
+    ).join("");
+    const isLive = w.status === "running" || w.status === "needs_input";
+    return `<div class="worker">
+      <div class="worker-header">
+        <span class="badge ${w.status}">${w.status}</span>
+        <span class="id">${w.id}</span>
+        <span class="title">${escapeHtml(w.title)}</span>
+        <span class="model">${escapeHtml(w.resolvedModel || w.model || "sonnet")}</span>
+        ${heartbeat}
+        <span class="timer">${elapsed}</span>
+      </div>
+      <div class="worker-body">
+        <div class="worker-log" data-wid="${w.id}">${logs || '<div class="line">(no logs yet)</div>'}</div>
+        <div class="tool-stream" data-wid="${w.id}">
+          <h5>tool stream</h5>
+          ${tools || '<div class="row">(none yet)</div>'}
+        </div>
+      </div>
+      ${isLive ? `<div class="worker-footer">
+        <textarea id="inject-${w.id}" placeholder="inject a note for this worker (acts like a mid-flight chat message)…"></textarea>
+        <button class="btn" onclick="injectPrompt('${s.id}','${w.id}')">Send</button>
+        <button class="btn danger" onclick="abortWorker('${s.id}','${w.id}')">Stop</button>
+      </div>` : ""}
+    </div>`;
+  }).join("");
+
+  const questionsHtml = (s.questions || []).map(q => `
+    <div class="question" data-qid="${q.id}">
+      <div class="who">worker ${q.workerId} needs your input</div>
+      <div class="q">${escapeHtml(q.question)}</div>
+      <textarea id="ans-${q.id}" placeholder="your answer..."></textarea>
+      <button onclick="submitAnswer('${s.id}','${q.id}')">send</button>
+    </div>
+  `).join("");
+
+  const summary = s.finalSummary
+    ? `<div class="summary"><h3>final summary</h3>${escapeHtml(s.finalSummary)}</div>` : "";
+
+  return workersHtml + questionsHtml + summary;
+}
+
+function renderFiles(s) {
+  const files = (s.files || []).slice().sort((a,b) => (b.lastChangedAt||0) - (a.lastChangedAt||0));
+  const totalAdd = files.reduce((n,f) => n + (f.reverted?0:f.additions), 0);
+  const totalDel = files.reduce((n,f) => n + (f.reverted?0:f.deletions), 0);
+  const liveFiles = files.filter(f => !f.reverted);
+  const undoAll = liveFiles.length
+    ? `<button class="btn danger" onclick="undoAllFiles('${s.id}')">Undo all (${liveFiles.length})</button>` : "";
+  const refresh = `<button class="btn" onclick="refreshFileStats('${s.id}')">Refresh stats</button>`;
+  if (files.length === 0) {
+    return `<div class="files-toolbar"><span class="summary-line">no files modified yet</span>${refresh}</div>`;
+  }
+  const rows = files.map(f => {
+    const tags = (f.workers || []).map(w =>
+      `<span class="worker-tag">${escapeHtml(w)}</span>`).join("");
+    const undo = f.reverted
+      ? `<span class="badge done">reverted</span>`
+      : `<button class="btn" onclick="undoFile('${s.id}','${encodeURIComponent(f.path)}')">undo</button>`;
+    return `<div class="file-row ${f.reverted?'reverted':''}">
+      <div class="path">${escapeHtml(f.path)}</div>
+      <div class="stats">
+        <span class="add">+${f.additions||0}</span>
+        <span class="del">-${f.deletions||0}</span>
+      </div>
+      <div class="workers">${tags}</div>
+      <div>${undo}</div>
+    </div>`;
+  }).join("");
+  return `
+    <div class="files-toolbar">
+      <span class="summary-line">${files.length} file${files.length===1?'':'s'} touched · <span style="color:var(--green)">+${totalAdd}</span> <span style="color:var(--red)">-${totalDel}</span></span>
+      ${refresh}
+      ${undoAll}
+    </div>
+    ${rows}
+  `;
+}
+
+function renderPlan(s) {
+  return s.workers.map(w => `
+    <div class="plan-card">
+      <h3>${escapeHtml(w.id)} — ${escapeHtml(w.title)}</h3>
+      <div class="meta">model: ${escapeHtml(w.resolvedModel || w.model || "sonnet")} · cwd: ${escapeHtml(w.cwd || s.cwd)}</div>
+      <pre>${escapeHtml(w.prompt)}</pre>
+    </div>
+  `).join("");
+}
+
+/* ------------ actions ------------ */
+
+function selectSession(id) {
+  state.activeId = id;
+  state.tab = "floor";
+  renderSidebar(); renderMain();
+}
+function setTab(t) { state.tab = t; renderMain(); }
+
+async function submitAnswer(sessionId, questionId) {
+  const el = document.getElementById(`ans-${questionId}`);
+  const answer = el.value.trim();
+  if (!answer) return;
+  await fetch(`/api/sessions/${sessionId}/answer`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ questionId, answer })
+  });
+}
+
+async function injectPrompt(sessionId, workerId) {
+  const el = document.getElementById(`inject-${workerId}`);
+  const message = el.value.trim();
+  if (!message) return;
+  el.value = "";
+  await fetch(`/api/sessions/${sessionId}/inject`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workerId, message })
+  });
+}
+
+async function abortWorker(sessionId, workerId) {
+  if (!confirm(`Stop worker ${workerId}?`)) return;
+  await fetch(`/api/sessions/${sessionId}/abort`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workerId })
+  });
+}
+async function abortSession(sessionId) {
+  if (!confirm("Abort the entire session? All running workers will be stopped.")) return;
+  await fetch(`/api/sessions/${sessionId}/abort`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({})
+  });
+}
+async function exitDaemon() {
+  if (!confirm("Close the foreman dashboard and shut down the daemon?\n\nAny running sessions will be aborted.")) return;
+  try {
+    await fetch(`/api/shutdown`, { method: "POST" });
+  } catch {}
+  document.body.innerHTML = `
+    <div style="display:flex; align-items:center; justify-content:center; height:100vh; color:var(--muted); flex-direction:column; gap:12px;">
+      <div style="font-size:16px; color:var(--text);">Foreman daemon stopped.</div>
+      <div>You can close this tab. Control returned to your Claude Code session.</div>
+    </div>`;
+}
+async function refreshFileStats(sessionId) {
+  await fetch(`/api/sessions/${sessionId}/files/refresh`, { method: "POST" });
+}
+async function undoFile(sessionId, encodedPath) {
+  const filePath = decodeURIComponent(encodedPath);
+  if (!confirm(`Undo changes to ${filePath}? The file will be restored to its pre-edit content.`)) return;
+  await fetch(`/api/sessions/${sessionId}/files/undo`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: filePath })
+  });
+}
+async function undoAllFiles(sessionId) {
+  if (!confirm("Undo ALL file changes in this session? Each modified file will be restored to its pre-edit content.")) return;
+  await fetch(`/api/sessions/${sessionId}/files/undo`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({})
+  });
+}
+
+/* ------------ notifications ------------ */
+
+function maybeRequestNotifPermission() {
+  if (state.notifPermissionAsked) return;
+  if (!("Notification" in window)) return;
+  if (Notification.permission === "default") {
+    Notification.requestPermission();
+  }
+  state.notifPermissionAsked = true;
+}
+function notifyAsk(question) {
+  if (!("Notification" in window)) return;
+  if (Notification.permission !== "granted") return;
+  if (document.hasFocus()) return;
+  try {
+    const n = new Notification("Foreman: worker needs input", { body: question.slice(0, 200), tag: "foreman-ask" });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch {}
+}
+function setFavicon(hasPending) {
+  const ico = document.getElementById("favicon");
+  if (!ico) return;
+  ico.href = hasPending
+    ? "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23161b22'/%3E%3Ccircle cx='8' cy='8' r='4' fill='%23d29922'/%3E%3C/svg%3E"
+    : "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23161b22'/%3E%3Ccircle cx='8' cy='8' r='3' fill='%2358a6ff'/%3E%3C/svg%3E";
+}
+function refreshFavicon() {
+  let pending = false;
+  for (const s of state.sessions.values()) {
+    if ((s.questions || []).length > 0) { pending = true; break; }
+  }
+  setFavicon(pending);
+}
+
+/* ------------ event stream ------------ */
+
+function applyEvent(ev) {
+  if (ev.type === "snapshot") {
+    state.sessions = new Map(ev.sessions.map(s => [s.id, s]));
+    if (!state.activeId && ev.sessions.length > 0) state.activeId = ev.sessions[0].id;
+  } else if (ev.type === "session_created") {
+    state.sessions.set(ev.session.id, ev.session);
+    if (!state.activeId) state.activeId = ev.session.id;
+  } else if (ev.type === "session_updated") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) Object.assign(s, ev.patch);
+  } else if (ev.type === "session_removed") {
+    state.sessions.delete(ev.sessionId);
+    if (state.activeId === ev.sessionId) state.activeId = state.sessions.keys().next().value || null;
+  } else if (ev.type === "worker_updated") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) {
+      const w = s.workers.find(x => x.id === ev.workerId);
+      if (w) Object.assign(w, ev.patch);
+    }
+  } else if (ev.type === "worker_log") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) {
+      const w = s.workers.find(x => x.id === ev.workerId);
+      if (w) { w.log = w.log || []; w.log.push(ev.entry); w.lastActivityAt = ev.entry.ts; }
+    }
+  } else if (ev.type === "worker_tool") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) {
+      const w = s.workers.find(x => x.id === ev.workerId);
+      if (w) { w.toolStream = w.toolStream || []; w.toolStream.push(ev.event); w.lastActivityAt = ev.event.ts; }
+    }
+  } else if (ev.type === "question_added") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) { s.questions = s.questions || []; s.questions.push(ev.question); }
+    if (!state.knownQuestionIds.has(ev.question.id)) {
+      state.knownQuestionIds.add(ev.question.id);
+      notifyAsk(ev.question.question);
+    }
+  } else if (ev.type === "question_answered") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) s.questions = (s.questions || []).filter(q => q.id !== ev.questionId);
+  } else if (ev.type === "file_changed") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) {
+      s.files = s.files || [];
+      const idx = s.files.findIndex(f => f.path === ev.file.path);
+      if (idx === -1) s.files.push(ev.file); else s.files[idx] = ev.file;
+    }
+  } else if (ev.type === "file_reverted") {
+    const s = state.sessions.get(ev.sessionId);
+    if (s) {
+      const f = (s.files || []).find(x => x.path === ev.path);
+      if (f) { f.reverted = true; f.additions = 0; f.deletions = 0; }
+    }
+  }
+  refreshFavicon();
+  renderSidebar();
+  renderMain();
+}
+
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.onmessage = (m) => {
+    try { applyEvent(JSON.parse(m.data)); } catch (e) { console.error(e); }
+  };
+  es.onerror = () => {
+    es.close();
+    setTimeout(connect, 1500);
+  };
+}
+maybeRequestNotifPermission();
+connect();
+// re-render every second so timers + heartbeats tick
+setInterval(() => { if (state.activeId) renderMain(); }, 1000);
+</script>
+</body>
+</html>
