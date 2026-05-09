@@ -566,7 +566,10 @@ function applyEvent(ev) {
   }
   refreshFavicon();
   renderSidebar();
-  renderMain();
+  // Don't replace the DOM while the user is typing an answer or injecting a note.
+  const active = document.activeElement;
+  const userTyping = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT");
+  if (!userTyping) renderMain();
 }
 
 function connect() {
@@ -582,7 +585,13 @@ function connect() {
 maybeRequestNotifPermission();
 connect();
 // re-render every second so timers + heartbeats tick
-setInterval(() => { if (state.activeId) renderMain(); }, 1000);
+setInterval(() => {
+  // Skip full re-render while the user is typing in any input/textarea.
+  // The timer will momentarily pause — acceptable vs. losing focus.
+  const active = document.activeElement;
+  if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) return;
+  if (state.activeId) renderMain();
+}, 1000);
 </script>
 </body>
 </html>
