@@ -131,12 +131,10 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
   return "";
 }
 
-function isAbsoluteOrInside(cwd: string, p: string): string | null {
+/** Resolve a file path to absolute. Always succeeds — no cwd restriction. */
+function resolveFilePath(cwd: string, p: string): string | null {
   if (!p) return null;
-  const abs = path.isAbsolute(p) ? p : path.join(cwd, p);
-  const rel = path.relative(cwd, abs);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
-  return abs;
+  return path.isAbsolute(p) ? p : path.join(cwd, p);
 }
 
 export async function runWorker(
@@ -242,12 +240,14 @@ Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End w
 
     if (WRITE_TOOLS.has(toolName)) {
       const fp = (input.file_path ?? input.path ?? input.notebook_path) as string | undefined;
-      const abs = fp ? isAbsoluteOrInside(workerCwd, fp) : null;
+      const abs = fp ? resolveFilePath(workerCwd, fp) : null;
       if (abs) {
         const snap = await snapshotFile(abs, sessionSnapshotsDir);
         if (snap) {
+          // Show path relative to cwd when inside it, absolute otherwise.
           const rel = path.relative(workerCwd, abs);
-          await postFileChange(sessionId, worker.id, rel, snap, workerCwd);
+          const displayPath = rel.startsWith("..") ? abs : rel;
+          await postFileChange(sessionId, worker.id, displayPath, snap, workerCwd);
         }
       }
     }
