@@ -91,13 +91,26 @@ async function loadPersistedSessions(): Promise<SessionState[]> {
   }
 }
 
+async function filesAreEqual(a: string, b: string): Promise<boolean> {
+  try {
+    const [ba, bb] = await Promise.all([fs.readFile(a), fs.readFile(b)]);
+    return ba.equals(bb);
+  } catch {
+    return false;
+  }
+}
+
 async function computeNumStat(snapshotAbs: string, currentAbs: string): Promise<{ additions: number; deletions: number }> {
+  // If the snapshot is identical to the current file the snapshot was taken
+  // post-write (new file). Diff against /dev/null to show all lines as additions.
+  const useDevNull = await filesAreEqual(snapshotAbs, currentAbs);
+  const base = useDevNull ? "/dev/null" : snapshotAbs;
   return new Promise((resolve) => {
-    const child = spawn("git", ["diff", "--no-index", "--numstat", snapshotAbs, currentAbs], {
+    const child = spawn("git", ["diff", "--no-index", "--numstat", base, currentAbs], {
       stdio: ["ignore", "pipe", "ignore"]
     });
     let out = "";
-    child.stdout.on("data", (b) => (out += b.toString()));
+    child.stdout.on("data", (b: Buffer) => (out += b.toString()));
     child.on("close", () => {
       const line = out.trim().split("\n")[0] ?? "";
       const parts = line.split(/\s+/);
@@ -411,10 +424,14 @@ export function startDaemon(): Promise<void> {
         if (!f.snapshotAbs) continue;
         const currentAbs = path.isAbsolute(f.path) ? f.path : path.join(session.cwd, f.path);
         try {
-          // if snapshot is an empty "__new__" baseline, the original didn't exist — delete the file
-          if (f.snapshotAbs.endsWith(".__new__")) {
+          const isNew = f.snapshotAbs.endsWith(".__new__") ||
+                        await filesAreEqual(f.snapshotAbs, currentAbs);
+          if (isNew) {
+            // File was created by the worker (snapshot == current or empty sentinel).
+            // Undo = delete the file.
             await fs.rm(currentAbs, { force: true });
           } else {
+            // File was edited — restore pre-edit snapshot content.
             const buf = await fs.readFile(f.snapshotAbs);
             await fs.mkdir(path.dirname(currentAbs), { recursive: true });
             await fs.writeFile(currentAbs, buf);
