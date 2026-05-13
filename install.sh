@@ -38,7 +38,8 @@ bun install
 # --- link foreman binary globally ---
 echo -e "\n${BLUE}==> Linking 'foreman' command globally${NC}"
 bun link 2>/dev/null || true
-bun link foreman 2>/dev/null || true
+# Try both name variants (legacy "foreman", current "claude-foreman").
+bun link claude-foreman 2>/dev/null || bun link foreman 2>/dev/null || true
 
 if command -v foreman >/dev/null 2>&1; then
   echo -e "${GREEN}ok:${NC} 'foreman' is on PATH (-> $(command -v foreman))"

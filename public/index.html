@@ -35,11 +35,20 @@
   }
   aside header .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
 
-  .session-item { padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .session-item { padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer; position: relative; }
   .session-item:hover { background: rgba(255,255,255,0.03); }
+  .session-item:hover .session-delete { opacity: 1; }
   .session-item.active { background: rgba(88,166,255,0.08); border-left: 3px solid var(--accent); padding-left: 13px; }
-  .session-item .goal { color: var(--text); margin-bottom: 4px; line-height: 1.35; }
+  .session-item .goal { color: var(--text); margin-bottom: 4px; line-height: 1.35; padding-right: 20px; }
   .session-item .meta { color: var(--muted); font-size: 11px; }
+  .session-delete {
+    position: absolute; top: 10px; right: 10px;
+    width: 18px; height: 18px; border-radius: 3px;
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 14px; line-height: 18px; text-align: center; padding: 0;
+    opacity: 0; transition: opacity 0.1s, color 0.1s;
+  }
+  .session-delete:hover { color: var(--red); }
   .badge { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; margin-right: 4px; text-transform: uppercase; }
   .badge.running { background: rgba(118,227,234,0.15); color: var(--cyan); }
   .badge.done { background: rgba(63,185,80,0.15); color: var(--green); }
@@ -47,6 +56,11 @@
   .badge.aborted { background: rgba(248,81,73,0.10); color: var(--red); }
   .badge.needs_input { background: rgba(210,153,34,0.18); color: var(--yellow); }
   .badge.pending { background: rgba(139,148,158,0.15); color: var(--muted); }
+  .badge.blocked { background: rgba(248,81,73,0.06); color: var(--muted); border: 1px dashed rgba(248,81,73,0.3); }
+  .badge.skipped { background: rgba(139,148,158,0.08); color: var(--muted); }
+  .badge.conflict { background: rgba(248,81,73,0.12); color: var(--red); }
+  .badge.cost { background: rgba(118,227,234,0.08); color: var(--cyan); font-variant-numeric: tabular-nums; }
+  .badge.deps { background: rgba(188,140,255,0.10); color: var(--purple); }
 
   main { overflow-y: auto; padding: 24px 28px; }
   .empty { color: var(--muted); text-align: center; margin-top: 80px; }
@@ -148,6 +162,8 @@
     margin-bottom: 6px; background: var(--panel); align-items: center;
   }
   .file-row.reverted { opacity: 0.5; }
+  .file-row.conflict { border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.04); }
+  .file-row .conflict-warn { font-size: 10px; color: var(--red); }
   .file-row .path { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
   .file-row .stats { font-size: 11px; font-variant-numeric: tabular-nums; }
   .file-row .stats .add { color: var(--green); }
@@ -192,10 +208,27 @@ const state = {
   sessions: new Map(),
   activeId: null,
   tab: "floor",            // floor | files | plan
-  scrollLockedToBottom: new Map(), // workerId -> boolean (true = follow tail)
+  scrollLockedToBottom: new Map(), // workerId -> boolean (true = follow tail for log)
+  toolScrollLocked: new Map(),     // workerId -> boolean (true = follow tail for tool stream)
   notifPermissionAsked: false,
-  knownQuestionIds: new Set()
+  knownQuestionIds: new Set(),
+  // Form value persistence across re-renders: keyed by element id.
+  draftValues: new Map()
 };
+
+/** Snapshot all textarea/input values before a render so we can restore them after. */
+function snapshotDrafts() {
+  document.querySelectorAll("textarea[id], input[id]").forEach((el) => {
+    if (el.value) state.draftValues.set(el.id, el.value);
+    else state.draftValues.delete(el.id);
+  });
+}
+function restoreDrafts() {
+  for (const [id, val] of state.draftValues.entries()) {
+    const el = document.getElementById(id);
+    if (el && !el.value) el.value = val;
+  }
+}
 
 function fmtTime(ms) {
   if (!ms) return "";
@@ -216,6 +249,18 @@ function fmtAgo(ts) {
   if (sec < 60) return sec + "s ago";
   return Math.floor(sec / 60) + "m ago";
 }
+function fmtCost(usd) {
+  if (usd == null || !Number.isFinite(usd)) return "—";
+  if (usd === 0) return "$0";
+  if (usd < 0.01) return "$" + usd.toFixed(4);
+  return "$" + usd.toFixed(3);
+}
+function fmtTokens(n) {
+  if (!n) return "0";
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return (n / 1000).toFixed(1) + "k";
+  return (n / 1_000_000).toFixed(2) + "M";
+}
 function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 }
@@ -229,6 +274,7 @@ function renderSidebar() {
   el.innerHTML = arr.map(s => {
     const cls = s.id === state.activeId ? "session-item active" : "session-item";
     const pendingQ = (s.questions || []).length;
+    const isLive = s.status === "running" || s.status === "planning";
     return `<div class="${cls}" onclick="selectSession('${s.id}')">
       <div class="goal">${escapeHtml(s.parentGoal || "(no goal)")}</div>
       <div class="meta">
@@ -236,6 +282,7 @@ function renderSidebar() {
         ${pendingQ ? `<span class="badge needs_input">${pendingQ} ASK</span>` : ""}
         ${s.workers.length} workers · ${fmtTime(s.startedAt)}
       </div>
+      ${!isLive ? `<button class="session-delete" title="Delete session" onclick="event.stopPropagation(); deleteSession('${s.id}')">×</button>` : ""}
     </div>`;
   }).join("");
 }
@@ -243,6 +290,7 @@ function renderSidebar() {
 function renderMain() {
   const main = document.getElementById("main");
   const s = state.sessions.get(state.activeId);
+  snapshotDrafts();
   if (!s) {
     main.innerHTML = `<div class="empty"><h1>no active sessions</h1>
       <div>run <code style="background:var(--panel);padding:2px 6px;border-radius:3px;">foreman "your task"</code> from any terminal</div></div>`;
@@ -251,6 +299,14 @@ function renderMain() {
 
   const isLive = s.status === "running" || s.status === "planning";
   const exitLabel = isLive ? "Exit (abort + close daemon)" : "Close daemon";
+  const totalCost = (s.workers || []).reduce((n, w) => n + ((w.usage && w.usage.costUsd) || 0), 0);
+  const totalIn = (s.workers || []).reduce((n, w) => n + ((w.usage && w.usage.inputTokens) || 0), 0);
+  const totalOut = (s.workers || []).reduce((n, w) => n + ((w.usage && w.usage.outputTokens) || 0), 0);
+  const costMeta = totalCost > 0
+    ? ` · <span class="badge cost" title="${totalIn} in / ${totalOut} out tokens">${fmtCost(totalCost)}</span>` : "";
+  const conflictCount = (s.files || []).filter(f => f.conflict && !f.reverted).length;
+  const conflictMeta = conflictCount > 0
+    ? ` · <span class="badge conflict" title="Files written by multiple workers">⚠ ${conflictCount} conflict${conflictCount===1?'':'s'}</span>` : "";
 
   const headerHtml = `
     <div class="session-header">
@@ -260,9 +316,12 @@ function renderMain() {
           ${s.id} · ${escapeHtml(s.cwd)} · started ${fmtTime(s.startedAt)} ·
           <span class="badge ${s.status}">${s.status}</span>
           ${s.finishedAt ? ` · took ${fmtDuration(s.startedAt, s.finishedAt)}` : ""}
+          ${costMeta}
+          ${conflictMeta}
         </div>
       </div>
       <div class="actions">
+        <button class="btn" onclick="exportSession('${s.id}')" title="Download a markdown report of this session">Export .md</button>
         ${isLive ? `<button class="btn warn" onclick="abortSession('${s.id}')">Abort session</button>` : ""}
         <button class="btn danger" onclick="exitDaemon()">${escapeHtml(exitLabel)}</button>
       </div>
@@ -280,6 +339,7 @@ function renderMain() {
   else if (state.tab === "plan") body = renderPlan(s);
 
   main.innerHTML = headerHtml + body;
+  restoreDrafts();
 
   // Auto-scroll: keep each worker-log pinned to bottom unless user scrolled up.
   if (state.tab === "floor") {
@@ -292,8 +352,15 @@ function renderMain() {
         state.scrollLockedToBottom.set(wid, atBottom);
       };
     });
+    // Same auto-scroll behavior for the tool stream panel.
     document.querySelectorAll(".tool-stream[data-wid]").forEach((el) => {
-      el.scrollTop = el.scrollHeight;
+      const wid = el.getAttribute("data-wid");
+      const locked = state.toolScrollLocked.get(wid) !== false;
+      if (locked) el.scrollTop = el.scrollHeight;
+      el.onscroll = () => {
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 10;
+        state.toolScrollLocked.set(wid, atBottom);
+      };
     });
   }
 }
@@ -313,12 +380,19 @@ function renderFloor(s) {
       `<div class="row"><span class="name">${escapeHtml(ev.name)}</span>${escapeHtml(ev.summary)}</div>`
     ).join("");
     const isLive = w.status === "running" || w.status === "needs_input";
+    const isRetryable = w.status === "failed" || w.status === "aborted" || w.status === "blocked";
+    const depsBadge = (w.dependsOn || []).length
+      ? `<span class="badge deps" title="Depends on">⮬ ${w.dependsOn.join(", ")}</span>` : "";
+    const costBadge = w.usage
+      ? `<span class="badge cost" title="${w.usage.inputTokens || 0} input · ${w.usage.outputTokens || 0} output tokens">${fmtCost(w.usage.costUsd)}</span>` : "";
     return `<div class="worker">
       <div class="worker-header">
         <span class="badge ${w.status}">${w.status}</span>
         <span class="id">${w.id}</span>
         <span class="title">${escapeHtml(w.title)}</span>
         <span class="model">${escapeHtml(w.resolvedModel || w.model || "sonnet")}</span>
+        ${depsBadge}
+        ${costBadge}
         ${heartbeat}
         <span class="timer">${elapsed}</span>
       </div>
@@ -333,6 +407,9 @@ function renderFloor(s) {
         <textarea id="inject-${w.id}" placeholder="inject a note for this worker (acts like a mid-flight chat message)…"></textarea>
         <button class="btn" onclick="injectPrompt('${s.id}','${w.id}')">Send</button>
         <button class="btn danger" onclick="abortWorker('${s.id}','${w.id}')">Stop</button>
+      </div>` : isRetryable ? `<div class="worker-footer">
+        <span style="color:var(--muted); font-size:11px; flex:1;">Worker ${w.status}. Retry will spawn a fresh foreman process for just this worker.</span>
+        <button class="btn warn" onclick="retryWorker('${s.id}','${w.id}')">Retry worker</button>
       </div>` : ""}
     </div>`;
   }).join("");
@@ -369,8 +446,10 @@ function renderFiles(s) {
     const undo = f.reverted
       ? `<span class="badge done">reverted</span>`
       : `<button class="btn" onclick="undoFile('${s.id}','${encodeURIComponent(f.path)}')">undo</button>`;
-    return `<div class="file-row ${f.reverted?'reverted':''}">
-      <div class="path">${escapeHtml(f.path)}</div>
+    const conflictTag = f.conflict && !f.reverted
+      ? `<span class="conflict-warn" title="${(f.workers||[]).length} workers wrote this file — last write wins">⚠ conflict</span>` : "";
+    return `<div class="file-row ${f.reverted?'reverted':''} ${f.conflict && !f.reverted ?'conflict':''}">
+      <div class="path">${escapeHtml(f.path)} ${conflictTag}</div>
       <div class="stats">
         <span class="add">+${f.additions||0}</span>
         <span class="del">-${f.deletions||0}</span>
@@ -390,13 +469,16 @@ function renderFiles(s) {
 }
 
 function renderPlan(s) {
-  return s.workers.map(w => `
+  return s.workers.map(w => {
+    const deps = (w.dependsOn || []).length ? ` · depends on: ${w.dependsOn.map(escapeHtml).join(", ")}` : "";
+    const cost = w.usage ? ` · ${fmtCost(w.usage.costUsd)} (${fmtTokens(w.usage.inputTokens)} in / ${fmtTokens(w.usage.outputTokens)} out)` : "";
+    return `
     <div class="plan-card">
       <h3>${escapeHtml(w.id)} — ${escapeHtml(w.title)}</h3>
-      <div class="meta">model: ${escapeHtml(w.resolvedModel || w.model || "sonnet")} · cwd: ${escapeHtml(w.cwd || s.cwd)}</div>
+      <div class="meta">model: ${escapeHtml(w.resolvedModel || w.model || "sonnet")} · cwd: ${escapeHtml(w.cwd || s.cwd)}${deps}${cost}</div>
       <pre>${escapeHtml(w.prompt)}</pre>
     </div>
-  `).join("");
+  `;}).join("");
 }
 
 /* ------------ actions ------------ */
@@ -406,12 +488,20 @@ function selectSession(id) {
   state.tab = "floor";
   renderSidebar(); renderMain();
 }
+async function deleteSession(id) {
+  const s = state.sessions.get(id);
+  if (!s) return;
+  if (!confirm(`Delete session "${(s.parentGoal || id).slice(0, 60)}"?\nThis removes it from the sidebar and deletes its files on disk.`)) return;
+  await fetch(`/api/sessions/${id}`, { method: "DELETE" });
+}
 function setTab(t) { state.tab = t; renderMain(); }
 
 async function submitAnswer(sessionId, questionId) {
   const el = document.getElementById(`ans-${questionId}`);
   const answer = el.value.trim();
   if (!answer) return;
+  el.value = "";
+  state.draftValues.delete(`ans-${questionId}`);
   await fetch(`/api/sessions/${sessionId}/answer`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ questionId, answer })
@@ -423,6 +513,7 @@ async function injectPrompt(sessionId, workerId) {
   const message = el.value.trim();
   if (!message) return;
   el.value = "";
+  state.draftValues.delete(`inject-${workerId}`);
   await fetch(`/api/sessions/${sessionId}/inject`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ workerId, message })
@@ -442,6 +533,17 @@ async function abortSession(sessionId) {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({})
   });
+}
+async function retryWorker(sessionId, workerId) {
+  if (!confirm(`Retry worker ${workerId}? This spawns a fresh foreman process for just this worker.\n\nUpstream workers' results will be re-injected as context.`)) return;
+  const r = await fetch(`/api/sessions/${sessionId}/worker/${workerId}/retry`, { method: "POST" });
+  if (!r.ok) {
+    alert("Retry failed to spawn — check the daemon logs.");
+  }
+}
+function exportSession(sessionId) {
+  // Browser-driven download — daemon streams a Content-Disposition response.
+  window.location.href = `/api/sessions/${sessionId}/export`;
 }
 async function exitDaemon() {
   if (!confirm("Close the foreman dashboard and shut down the daemon?\n\nAny running sessions will be aborted.")) return;
@@ -566,31 +668,57 @@ function applyEvent(ev) {
   }
   refreshFavicon();
   renderSidebar();
-  // Don't replace the DOM while the user is typing an answer or injecting a note.
+  // Re-render even while a textarea is focused — draft values are preserved
+  // via snapshotDrafts/restoreDrafts so the user keeps what they typed.
+  // We still preserve focus and caret position best-effort.
   const active = document.activeElement;
-  const userTyping = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT");
-  if (!userTyping) renderMain();
+  const focusedId = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") ? active.id : null;
+  const selStart = focusedId ? active.selectionStart : null;
+  const selEnd = focusedId ? active.selectionEnd : null;
+  renderMain();
+  if (focusedId) {
+    const next = document.getElementById(focusedId);
+    if (next) {
+      next.focus();
+      if (selStart != null) try { next.setSelectionRange(selStart, selEnd); } catch {}
+    }
+  }
 }
 
+let sseRetryAttempt = 0;
 function connect() {
   const es = new EventSource("/api/stream");
+  es.onopen = () => { sseRetryAttempt = 0; };
   es.onmessage = (m) => {
     try { applyEvent(JSON.parse(m.data)); } catch (e) { console.error(e); }
   };
   es.onerror = () => {
     es.close();
-    setTimeout(connect, 1500);
+    // Exponential backoff with jitter: 1s, 2s, 4s, 8s, 16s, capped at 30s.
+    const base = Math.min(1000 * Math.pow(2, sseRetryAttempt), 30000);
+    const jitter = Math.random() * Math.min(1000, base / 2);
+    sseRetryAttempt = Math.min(sseRetryAttempt + 1, 8);
+    setTimeout(connect, base + jitter);
   };
 }
 maybeRequestNotifPermission();
 connect();
-// re-render every second so timers + heartbeats tick
+// re-render every second so timers + heartbeats tick.
+// Drafts and focus are restored after render so the user keeps what they typed.
 setInterval(() => {
-  // Skip full re-render while the user is typing in any input/textarea.
-  // The timer will momentarily pause — acceptable vs. losing focus.
+  if (!state.activeId) return;
   const active = document.activeElement;
-  if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) return;
-  if (state.activeId) renderMain();
+  const focusedId = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") ? active.id : null;
+  const selStart = focusedId ? active.selectionStart : null;
+  const selEnd = focusedId ? active.selectionEnd : null;
+  renderMain();
+  if (focusedId) {
+    const next = document.getElementById(focusedId);
+    if (next) {
+      next.focus();
+      if (selStart != null) try { next.setSelectionRange(selStart, selEnd); } catch {}
+    }
+  }
 }, 1000);
 </script>
 </body>

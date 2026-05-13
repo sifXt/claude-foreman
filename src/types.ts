@@ -4,7 +4,8 @@ export type WorkerStatus =
   | "needs_input"
   | "done"
   | "failed"
-  | "aborted";
+  | "aborted"
+  | "blocked";
 
 export type ModelChoice = "opus" | "sonnet" | "haiku" | string;
 
@@ -14,6 +15,16 @@ export interface WorkerSpec {
   prompt: string;
   cwd?: string;
   model?: ModelChoice;
+  /** worker ids that must complete (status="done") before this worker starts. Their final reports are injected as context. */
+  dependsOn?: string[];
+}
+
+export interface WorkerUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationTokens?: number;
+  cacheReadTokens?: number;
+  costUsd: number;
 }
 
 export interface Worker extends WorkerSpec {
@@ -28,6 +39,8 @@ export interface Worker extends WorkerSpec {
   lastActivityAt?: number;
   /** model resolved for this worker (after defaults) */
   resolvedModel?: string;
+  /** token usage and cost (populated when worker finishes) */
+  usage?: WorkerUsage;
 }
 
 export interface LogEntry {
@@ -68,6 +81,8 @@ export interface FileChange {
   /** if undo has been done */
   reverted?: boolean;
   lastChangedAt: number;
+  /** true when 2+ workers have written this file in the same session */
+  conflict?: boolean;
 }
 
 export interface SessionState {

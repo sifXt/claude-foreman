@@ -1,6 +1,8 @@
 # Claude Foreman
 
-A multi-agent orchestrator for Claude Code. **You are the owner**, each Claude Code session that calls foreman is a **manager**, foreman dispatches **workers** in parallel, and every worker reports to a shared **floor view** dashboard at `http://127.0.0.1:7777`.
+> Multi-agent orchestrator for [Claude Code](https://claude.com/claude-code). One owner, many workers, one floor view.
+
+Claude Foreman decomposes a task into independent worker subtasks and runs each as its own Claude session in parallel. Every worker streams to a shared web dashboard at `http://127.0.0.1:7777` so you can watch what's happening, inject mid-flight notes, answer blocking questions, and undo file changes per worker.
 
 ```
                 ┌──────────────────────────┐
@@ -18,44 +20,45 @@ A multi-agent orchestrator for Claude Code. **You are the owner**, each Claude C
         │ (Foreman) │  │ (Foreman) │  │ (Foreman)│
         └──┬──┬──┬──┘  └─┬──┬──┬───┘  └──┬──┬────┘
            │  │  │       │  │  │         │  │
-        worker workers (parallel `query()` calls — each its own Claude session)
+        worker workers — parallel `query()` calls, one Claude session each
 ```
 
-## What it does
+## Features
 
-1. You give it a task — directly via CLI, or by telling Claude Code "have foreman handle this"
-2. The planner decomposes the task into independent worker subtasks (with per-worker model choice: opus / sonnet / haiku)
-3. Workers run in parallel, each its own Claude session with full Claude Code tools (Read/Write/Edit/Bash/Grep/Glob/WebFetch)
-4. The dashboard shows every worker's live status, log stream, **tool stream**, **timer**, **model**, and any pending question
-5. When a worker hits a blocking question, it calls a special `mcp__foreman__ask_user` tool — the question pops up on the dashboard, you type the answer, the worker resumes
-6. **You can inject mid-flight notes** into any running worker — like sending a chat message into a live Claude Code session
-7. **Files tab** lists every modified file with `+adds / -dels`, the worker(s) that touched it, and a per-file **undo** button (top-level "undo all" too)
-8. **Plan tab** shows the original prompt and per-worker scopes
-9. **Exit** button cleanly aborts running work and shuts down the daemon
-10. When all workers finish, a synthesizer agent produces a tight final summary
+- **Parallel + dependency-aware execution.** Workers with no `dependsOn` run in parallel. Workers with dependencies wait for their upstream workers and receive those reports as injected context.
+- **Per-worker model selection** — `haiku`, `sonnet`, or `opus`, picked per worker to keep cost down.
+- **Live floor view.** Every worker's log, tool stream, timer, model, and last-activity heartbeat update in real time. SSE with exponential backoff + jitter on reconnect.
+- **Mid-flight injection.** Type a note in the dashboard, hit Send — the worker receives it as a new user message in the same session.
+- **Blocking questions.** A worker can call `mcp__foreman__ask_user(question)` and pause until you answer in the dashboard.
+- **File tracking with per-file undo.** Every write/edit snapshots the pre-edit content. Undo one file, undo all, or refresh stats.
+- **Conflict detection.** When two workers write the same file, the dashboard flags it visibly so you don't lose work to a silent last-write-wins race.
+- **Cost & token display.** Every worker shows its cost and token usage; the session header sums them.
+- **Retry a single failed worker.** Failed, aborted, or blocked workers get a Retry button — re-run just that worker with upstream results re-injected.
+- **Session export.** One click → markdown report containing the plan, every worker's prompt and report, file changes, and cost.
+- **Session deletion.** Old sessions can be removed from the sidebar with their files on disk.
 
 ## Auth
 
 Foreman reuses your **existing Claude Code login** — no separate API key needed. The Claude Agent SDK falls back to the `claude` CLI's stored credentials. If `claude --version` works on your machine, foreman works.
 
-(You can still set `ANTHROPIC_API_KEY` to override, e.g. for billing isolation.)
+You can override with `ANTHROPIC_API_KEY` for billing isolation.
 
 ## Install
 
-Requires [Bun](https://bun.sh). One command:
+Requires [Bun](https://bun.sh).
 
 ```bash
-git clone https://github.com/<you>/foreman.git
-cd foreman
+git clone https://github.com/sifXt/claude-foreman.git
+cd claude-foreman
 ./install.sh
 ```
 
 The installer:
-1. Runs `bun install`
-2. `bun link`s `foreman` onto your `PATH`
-3. Copies the foreman skill into `~/.claude/skills/foreman/SKILL.md` so any Claude Code session can trigger it
+1. `bun install` — pulls dependencies
+2. `bun link` — puts `foreman` on your `PATH`
+3. Copies `skills/foreman/SKILL.md` into `~/.claude/skills/foreman/SKILL.md` so any Claude Code session can trigger it
 
-After install, verify:
+Verify:
 ```bash
 foreman --status
 ```
@@ -64,15 +67,15 @@ If `foreman` isn't on your PATH, add bun's global bin (typically `~/.bun/bin`) t
 
 ## Usage
 
-### From a Claude Code session (the main way)
+### From a Claude Code session (recommended)
 
-After `./install.sh`, in any Claude Code session say:
+After installing the skill, in any Claude Code session say:
 
 > Have foreman audit my /api routes for missing auth and write tests for the gaps. Use opus for the audit, sonnet for the test writing.
 
-Claude Code will invoke the skill, dry-run the plan, show it to you, run foreman, and surface the final summary. The dashboard auto-opens in your browser.
+Claude Code will design the plan, show it to you, get your confirmation, write the plan file, run foreman, and surface the final summary. The dashboard opens automatically in your browser.
 
-You can run **multiple managers in parallel** — open another Claude Code session, kick off another foreman task, and both sessions show up side-by-side in the floor view.
+You can run multiple managers in parallel — open another Claude Code session, kick off another foreman task, and both show up side by side in the floor view.
 
 ### Direct CLI
 
@@ -82,6 +85,8 @@ foreman "your task" --cwd ~/projects/myrepo    # set working dir for workers
 foreman "your task" --model opus               # planner/synthesizer model
 foreman --dry "your task"                      # plan only, print JSON
 foreman --plan plan.json                       # run a hand-written plan
+foreman --retry <session> <worker>             # retry one worker from a prior run
+foreman --export <session> [out.md]            # export session as markdown
 foreman --no-open                              # don't open browser
 foreman --no-web                               # skip dashboard, stdout-only
 foreman --status                               # is the daemon up?
@@ -90,23 +95,30 @@ foreman daemon                                 # start daemon in foreground
 
 ### Hand-written plan
 
+Each worker may declare a `dependsOn` list. Workers with no deps start immediately and run in parallel; dependents wait and receive their upstream workers' final reports as context.
+
 ```json
 {
-  "summary": "audit auth on /api routes and write missing tests",
+  "summary": "research two storage approaches, then write a recommendation",
   "workers": [
     {
-      "id": "audit",
-      "title": "auth audit",
-      "prompt": "Read every file under src/api/. List each handler and whether it has an auth check (requireAuth, isAuthed, session middleware). Output a markdown table.",
-      "model": "opus",
-      "cwd": "/path/to/myapp"
+      "id": "research-postgres",
+      "title": "Research Postgres approach",
+      "prompt": "Investigate using Postgres with jsonb columns for this use case. Output a markdown summary of pros/cons.",
+      "model": "sonnet"
     },
     {
-      "id": "tests",
-      "title": "write missing auth tests",
-      "prompt": "For every route in src/api/, write tests/auth/<route>.test.ts asserting 401 when no session. Use existing helpers from tests/helpers/.",
-      "model": "sonnet",
-      "cwd": "/path/to/myapp"
+      "id": "research-mongo",
+      "title": "Research MongoDB approach",
+      "prompt": "Investigate using MongoDB for this use case. Output a markdown summary of pros/cons.",
+      "model": "sonnet"
+    },
+    {
+      "id": "recommend",
+      "title": "Write recommendation",
+      "prompt": "Read the two research reports and write a one-page recommendation with rationale.",
+      "model": "opus",
+      "dependsOn": ["research-postgres", "research-mongo"]
     }
   ]
 }
@@ -116,39 +128,41 @@ foreman daemon                                 # start daemon in foreground
 foreman --plan myplan.json
 ```
 
-## Dashboard features (the floor view)
+## Dashboard
 
 Every session has three tabs:
 
 ### Floor (default)
-- One panel per worker
-- **Live timer** in `1m 23s` format that freezes the moment the worker finishes
-- **Model badge** showing which model the worker is running on
-- **Heartbeat** ("last activity 4s ago") so you can spot a stalled worker
-- **Tool stream** — a separate column showing each tool call (Read/Edit/Bash/etc.) with its target so you see what the worker is touching at a glance
-- **Auto-scroll** keeps logs pinned to the latest message; scroll up and it stops following
-- **Inject prompt** — every running worker has a textarea + Send button. Type a note, hit Send, and the worker receives it as the next user message in its session (just like sending a message into a live Claude Code chat)
-- **Stop** button per worker for surgical aborts
-- **Browser notification + favicon dot** when any worker calls `ask_user`
+- One panel per worker with live timer, model badge, dependency badge, cost badge, heartbeat
+- **Tool stream** column showing each tool call with its target — see what files a worker is touching at a glance
+- **Auto-scroll** on both the log and the tool stream — scroll up to detach, scroll to bottom to re-attach
+- **Inject prompt** textarea per running worker — sends a new user message into the worker's session
+- **Retry** button for failed / aborted / blocked workers
+- **Stop** button for surgical aborts
+- Browser notification + favicon dot when any worker calls `ask_user`
+- Form persistence — typed values are preserved across re-renders, so you never lose what you were typing
 
 ### Files
-- Every file modified by any worker, with `+adds / -dels` (computed via `git diff --no-index --numstat`)
-- Tag(s) showing which worker(s) touched the file
-- **Undo** per file (restores pre-edit content from the snapshot taken before the first write)
+- Every modified file with `+adds / -dels`, the worker(s) that touched it, and a per-file **Undo**
+- **Conflict warning** when 2+ workers wrote the same file
 - **Undo all** at the top
 - **Refresh stats** to recompute after live edits
 
 ### Plan
-- The original plan summary
-- Each worker's id, title, resolved model, cwd, and full prompt — so you can see exactly what was dispatched
+- Each worker's id, title, model, cwd, full prompt, dependencies, and final cost
 
-### Top-bar buttons
-- **Abort session** — interrupt all running workers in this session (other sessions keep going)
+### Header buttons
+- **Export .md** — download a markdown report of the entire session
+- **Abort session** — interrupt all running workers in this session
 - **Exit** — abort + shut the daemon down + close. Returns control to your Claude Code session.
 
-## How a worker asks you a question
+### Sidebar
+- Live and historical sessions, newest first
+- Hover over a finished session to reveal a **×** delete button (removes from the sidebar and deletes the session's files on disk)
 
-Workers have one extra tool: `mcp__foreman__ask_user(question)`. The system prompt tells them to use it ONLY for blocking questions where guessing would cause damage. When called:
+## How a worker asks a question
+
+Workers have one extra MCP tool: `mcp__foreman__ask_user(question)`. The system prompt tells them to use it only when the answer would change their approach in a way they can't reasonably guess.
 
 1. Worker pauses (status → `needs_input`, yellow on the dashboard)
 2. The question appears in the session's panel with a textarea
@@ -156,18 +170,18 @@ Workers have one extra tool: `mcp__foreman__ask_user(question)`. The system prom
 4. The daemon routes the answer back to that specific worker's foreman process
 5. Worker receives the answer as the tool result and resumes
 
-This is the human-in-the-loop primitive. If multiple workers ask at once, they queue up — answer them in any order.
+If multiple workers ask at once they queue up — answer in any order.
 
 ## Mid-flight steering
 
-Workers run in **streaming-input mode** under the hood (`prompt: AsyncIterable<SDKUserMessage>`), so each worker is effectively a long-lived Claude session. Whenever you type into the inject textarea and hit Send, your message gets yielded into the same session as a new user message prefixed `[OWNER NOTE]`. The worker reads it on its next turn and adapts. No restart, no context loss.
+Workers run in streaming-input mode (`prompt: AsyncIterable<SDKUserMessage>`), so each worker is a long-lived Claude session. When you inject a note from the dashboard, your message gets yielded into the same session as a new user message prefixed `[OWNER NOTE]`. The worker reads it on its next turn and adapts. No restart, no context loss.
 
 ## Multi-manager (CEO mode)
 
-The daemon is a single persistent process on `127.0.0.1:7777`. Every foreman invocation registers a new session with it. So:
+The daemon is a single persistent process on `127.0.0.1:7777`. Every `foreman` invocation registers a new session with it. So:
 
-- Open Claude Code in repo A, say "foreman this": session A appears in the sidebar
-- Open Claude Code in repo B, say "foreman this": session B appears below
+- Open Claude Code in repo A, say "foreman this" → session A appears in the sidebar
+- Open Claude Code in repo B, say "foreman this" → session B appears below
 - Both run in parallel, both stream to the same dashboard
 - You sit on `localhost:7777` and supervise the floor
 
@@ -178,15 +192,6 @@ To stop the daemon:
 lsof -ti:7777 | xargs kill
 ```
 
-## Per-worker models
-
-Each worker picks its own model. Defaults to `sonnet` if you don't say otherwise. The planner picks reasonably:
-- `haiku` for cheap mechanical work (renames, log parsing)
-- `sonnet` for default
-- `opus` for tricky reasoning, ambiguous specs
-
-Override per worker in the plan JSON, or pass `--model` to set the planner/synthesizer's model (workers ignore this — they use what's in the plan).
-
 ## Sessions on disk
 
 Every run writes to `sessions/<session-id>/`:
@@ -196,16 +201,22 @@ Every run writes to `sessions/<session-id>/`:
 - `events.jsonl` — append-only audit log
 - `snapshots/` — pre-edit copies of every file a worker is about to modify (used for undo)
 
+Persistence is debounced — rapid status/log updates coalesce into at most one disk write per session per ~500ms, keeping the daemon responsive under load.
+
 ## Limits / notes
 
-- The planner is a single LLM call — bad input, bad plan. Use `--dry` for high-stakes work.
-- Workers run in `permissionMode: "default"` with a `canUseTool` callback that auto-approves but snapshots files before edits. If you want strict prompting, customize `src/worker.ts`.
-- Workers share the filesystem. If two workers edit the same file, you race. The planner is told to partition cleanly, but verify with `--dry`.
-- Cost: a 5-worker run is ~5x the tokens of a single Claude session. Don't run it on trivial tasks.
+- The planner is a single LLM call — bad input, bad plan. Use `--dry` for high-stakes work, or hand-write a plan and use `--plan`.
+- Workers run in `permissionMode: "acceptEdits"` and snapshot files before any write. Customize in `src/worker.ts`.
+- Workers share the filesystem. The dashboard now flags file conflicts when two workers touch the same path, but the actual partition discipline is still on the planner.
+- Cost: a 5-worker run is roughly 5× the tokens of a single Claude session. The dashboard shows per-worker and session totals so you can see exactly where money went.
 - The daemon is unauthenticated and bound to `127.0.0.1` only. Don't expose it.
-- Undo restores the snapshot taken **the first time a worker tried to edit that file**. Subsequent edits by other workers are also undone in one shot.
+- Undo restores the snapshot taken the first time any worker tried to write a file. Subsequent edits by other workers are undone in one shot.
 - File diff stats use `git diff --no-index --numstat`; git is required regardless of whether the cwd is a repo.
+
+## Contributing
+
+PRs welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
 
-MIT
+MIT — see [LICENSE](./LICENSE).

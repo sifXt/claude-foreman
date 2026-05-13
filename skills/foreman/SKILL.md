@@ -5,95 +5,131 @@ description: Delegate a task to Claude Foreman — a multi-agent orchestrator th
 
 # Claude Foreman skill
 
-You are about to hand a task off to **Foreman**, the user's multi-agent orchestrator. The user is the **owner**; you (this Claude Code session) are a **manager**; Foreman dispatches **workers** in parallel; everything streams to a shared dashboard at `http://127.0.0.1:7777`.
+You are the **manager** — you design the plan; Foreman only executes it. Workers run in parallel and stream to a shared dashboard at `http://127.0.0.1:7777`.
 
-The CLI is on the user's `PATH` as `foreman`. (If for some reason `foreman` isn't on PATH, check whether the repo lives somewhere reachable and run `bun run <repo>/src/cli.tsx` instead.)
+CLI: `bun run ~/projects/personal/foreman/src/cli.tsx` (or `foreman` if on PATH).
 
-## When to use this skill
+---
 
-Use foreman when the task has **2 or more genuinely independent subtasks** that can run in parallel. Examples:
-- "audit auth on every API route AND write missing tests" — two independent passes
+## When to use foreman
+
+**Only use foreman** when the task has **2 or more genuinely independent subtasks** that cannot be done sequentially and benefit from real parallelism:
+- "research approach A and approach B simultaneously"
+- "audit auth on every route AND write missing tests" — independent passes
+- "implement feature F on frontend AND backend simultaneously"
 - "refactor module X into A, B, C" — partition by submodule
-- "research approach 1, approach 2, approach 3 and compare" — fan-out
 
-Do NOT use foreman when:
-- The task is a single edit or fits in one focused session
-- Steps are inherently sequential (each depends on the prior)
-- The user just wants *you* to do it — only invoke foreman when they ask, or when you'd like to suggest it (then ask first)
+**Do NOT use foreman** for:
+- Tasks with fewer than 2 genuinely independent parts
+- Single-file edits, small focused tasks, or simple changes — just do it yourself
+- Sequential steps where later steps depend on earlier ones
+- Tasks you can finish faster alone than the foreman coordination overhead takes
 
-## What you do when invoked
+---
 
-### Step 1 — confirm fit + clarify
-Briefly tell the user you're about to delegate to foreman, and confirm:
-1. The task statement (one sentence)
-2. The working directory (default: current `cwd`)
-3. Any constraints they want to specify (e.g. "use opus for the planning worker", "no commits, just diffs")
+## Workflow
 
-If the task is ambiguous, ask clarifying questions via `AskUserQuestion` BEFORE invoking foreman. Foreman's planner will not get the user's nuance — you must surface it now.
+### Step 1 — design plan and show the user FIRST (no files written yet)
 
-### Step 2 — produce a plan (recommended) or let foreman plan
+Think through the task and design the worker breakdown. **Before writing any JSON or running any commands**, present the plan to the user in plain text and ask for confirmation:
 
-**Mode A — let foreman auto-plan** (one shot):
-```bash
-foreman "<task>" --cwd "<user-cwd>" --no-open
+```
+Here's the Foreman plan (N workers):
+1. **Worker title** — what this worker will do
+2. **Worker title** — what this worker will do
+...
+
+Estimated cost: roughly Nx a single-agent run. Proceed?
 ```
 
-**Mode B — pre-plan then run** (more control, recommended for high-stakes work):
-```bash
-foreman --dry "<task>" --cwd "<user-cwd>" > /tmp/foreman-plan.json
+Do NOT write anything or run anything yet. Wait for the user to confirm (or adjust the plan).
+
+### Step 2 — after confirmation: write the plan JSON (no permission prompt needed)
+
+Only after the user confirms, write `/tmp/foreman-plan.json`:
+
+```json
+{
+  "summary": "One-sentence description of the overall task",
+  "workers": [
+    {
+      "id": "w1",
+      "title": "Short worker title",
+      "prompt": "Full self-contained prompt. Include all context — file paths, what to search for, what to produce. Workers have no shared memory.",
+      "model": "sonnet"
+    },
+    {
+      "id": "w2",
+      "title": "Synthesis worker",
+      "prompt": "...",
+      "model": "opus",
+      "dependsOn": ["w1"]
+    }
+  ]
+}
 ```
-Read `/tmp/foreman-plan.json`, show the worker list to the user (titles + models + scopes), let them edit or approve. If they want changes, edit the JSON and:
+
+**Model selection — minimize cost aggressively:**
+- `haiku` — read-only searches, simple lookups, data gathering, anything non-creative
+- `sonnet` — standard implementation work (default)
+- `opus` — only for genuinely complex reasoning or architecture decisions
+
+Use `haiku` for any worker that is primarily reading/searching. Fewer workers and cheaper models = lower cost. Merge related work when possible.
+
+**`dependsOn` — for multi-phase tasks:**
+A worker with `dependsOn: ["w1", "w2"]` starts only after w1 and w2 complete. Their final reports are injected as context.
+
+- Use it when a worker genuinely needs an earlier worker's output (e.g., a "write recommendation" worker that needs two research reports first).
+- Do NOT use it just because workers touch the same area — if they can run in parallel, leave dependsOn empty.
+- Workers with no `dependsOn` run fully in parallel.
+- If an upstream worker fails, its dependents are marked `blocked` and skipped (not run).
+
+### Step 3 — run (no confirmation needed, the user already approved)
+
 ```bash
-foreman --plan /tmp/foreman-plan.json --no-open
+bun run ~/projects/personal/foreman/src/cli.tsx --plan /tmp/foreman-plan.json
 ```
 
-**Default to Mode B** unless the task is small or the user is in a hurry.
+The browser dashboard opens automatically at `http://127.0.0.1:7777`. The bash call blocks until all workers finish.
 
-### Step 3 — surface the dashboard
-After invoking, tell the user the dashboard URL (`http://127.0.0.1:7777`) and the session ID printed by foreman. Tell them:
-- Workers will pause and ask questions in the dashboard if they hit a blocker
-- They can inject mid-flight notes into any running worker (the textarea at the bottom of each worker)
-- The "Files" tab shows what was modified, with per-file undo
-- The "Exit" button shuts the daemon down cleanly when they're done
+### Step 4 — context handoff (you take control back)
 
-If `open` package fails on their system, tell them to open `http://127.0.0.1:7777` manually.
+When the bash call returns, its stdout contains `=== final summary ===` followed by a synthesis of all worker results. **Use that stdout output directly — do not read any session files.**
 
-### Step 4 — wait, then summarize
-Foreman runs synchronously — your bash call blocks until all workers finish (or fail). When it returns:
-- Read the final summary it printed
-- Read the `summary.md` saved at `<repo>/sessions/<session-id>/`
-- Present a tight recap to the user: what each worker did, what landed, what's still open
+After foreman returns:
+1. Parse the final summary from stdout
+2. Check if all workers succeeded (look for "failed" or "aborted" workers in the summary)
+3. Tell the user concisely: what each worker did, what files changed, what succeeded/failed
+4. If there is follow-up work (failed workers, open threads, next steps), say so and offer to continue
+5. **Continue the conversation naturally** — you are fully back in control; treat foreman as if it was just part of your own execution
 
-If a worker failed, do not paper over it — tell the user which one and the error.
+Do NOT end the response with just the summary. Keep the thread going — ask the user what's next or proceed with obvious next steps.
 
-## Per-worker model selection
-
-The plan JSON's `model` field per worker accepts: `opus`, `sonnet`, `haiku`, or any full model id. Default is `sonnet` if omitted. If the user requests specific models ("use opus for the architecture worker"), edit the plan JSON before invoking with `--plan`.
-
-## Daemon
-
-The dashboard daemon auto-starts on first use. It runs at `127.0.0.1:7777` and persists across foreman invocations — multiple parallel manager sessions all post to the same dashboard. Each manager's run shows up as a session in the sidebar.
-
-To check daemon status:
-```bash
-foreman --status
-```
+---
 
 ## Rules
 
-- **Never invoke foreman silently.** Confirm with the user first — they're the owner, you're the manager. Show them the plan or the task statement before dispatching.
-- **Never fabricate worker output.** If foreman reports a failure, report it accurately.
-- **Never run foreman on a task that's better done directly.** A single-file edit doesn't need parallelization.
-- **Long-running:** foreman runs can take many minutes if workers are doing real work. Don't time out — wait for it.
-- **Cost:** a 5-worker run is ~5x the tokens. If the user might not realize, mention it before invoking.
+- **Plan first, execute after confirmation.** Always show the plan to the user and get a yes before writing JSON or running commands.
+- **You write the plan.** Never use `--dry` to outsource planning.
+- **Never use `--no-open`.** Dashboard always opens.
+- **Minimize workers and cost.** Fewer workers, cheaper models where possible.
+- **Never fabricate output.** Report failures from the stdout summary accurately.
+- **Always hand back context.** After foreman finishes, don't stop — summarize and continue.
 
-## Quick examples
+---
 
-User: "Have foreman audit my entire /api directory for missing auth and write tests for the gaps."
-You: confirm scope → dry-run plan → show user the 2-3 workers (audit, test-writer) → run with `--plan` → summarize.
+## Quick reference
 
-User: "Foreman this: refactor the auth module into separate files for session, oauth, and middleware."
-You: confirm cwd → dry-run plan → likely 3 workers, one per submodule → confirm partition is non-overlapping → run → summarize.
+```bash
+# Write the plan yourself to /tmp/foreman-plan.json, then:
+bun run ~/projects/personal/foreman/src/cli.tsx --plan /tmp/foreman-plan.json
 
-User: "Use foreman to research three caching strategies and recommend one."
-You: confirm scope → 3 research workers (one per strategy, can be haiku) + 1 synthesizer worker (sonnet/opus) → run → summarize.
+# Retry just one failed worker from a previous session:
+bun run ~/projects/personal/foreman/src/cli.tsx --retry <session-id> <worker-id>
+
+# Export a session as a markdown report:
+bun run ~/projects/personal/foreman/src/cli.tsx --export <session-id> /tmp/report.md
+
+# Check daemon status:
+bun run ~/projects/personal/foreman/src/cli.tsx --status
+```

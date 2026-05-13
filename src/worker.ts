@@ -35,6 +35,8 @@ interface RunWorkerArgs {
   subscribeInjects: (workerId: string, cb: (text: string) => void) => () => void;
   /** signal that the worker should be aborted */
   abortSignal: AbortSignal;
+  /** results from upstream workers this worker depends on, keyed by worker id */
+  upstreamResults?: Map<string, { title: string; result: string }>;
 }
 
 interface AskUserChannel {
@@ -189,11 +191,18 @@ export async function runWorker(
   let finishedNaturally = false;
 
   async function* promptStream(): AsyncIterableIterator<SDKUserMessage> {
+    let upstreamSection = "";
+    if (args.upstreamResults && args.upstreamResults.size > 0) {
+      upstreamSection = "\n\n# Output from workers you depend on\n";
+      for (const [id, { title, result }] of args.upstreamResults.entries()) {
+        upstreamSection += `\n## ${id} — ${title}\n${result}\n`;
+      }
+    }
     const fullPrompt = `# Parent task
 ${parentGoal}
 
 # Your scope (worker ${worker.id}: ${worker.title})
-${worker.prompt}
+${worker.prompt}${upstreamSection}
 
 # Reminder
 Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End with a tight final report.`;
@@ -293,10 +302,27 @@ Stay in scope. Use \`mcp__foreman__ask_user\` only for blocking questions. End w
           }
         }
       } else if (msg.type === "result") {
+        const usage = (msg as any).usage as
+          | { input_tokens?: number; output_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number }
+          | undefined;
+        const cost = typeof (msg as any).total_cost_usd === "number" ? (msg as any).total_cost_usd : 0;
+        const usagePatch = usage
+          ? {
+              usage: {
+                inputTokens: usage.input_tokens ?? 0,
+                outputTokens: usage.output_tokens ?? 0,
+                cacheCreationTokens: usage.cache_creation_input_tokens,
+                cacheReadTokens: usage.cache_read_input_tokens,
+                costUsd: cost
+              }
+            }
+          : undefined;
         if (msg.subtype === "success") {
           finalText = msg.result;
           await postLog(sessionId, worker.id, "DONE", "sys");
+          if (usagePatch) await postStatus(sessionId, worker.id, usagePatch);
         } else {
+          if (usagePatch) await postStatus(sessionId, worker.id, usagePatch);
           throw new Error(msg.subtype);
         }
         finishedNaturally = true;

@@ -1,8 +1,32 @@
+# dependencies
 node_modules/
+
+# bun
+bun.lockb
+
+# runtime state — per-session output, daemon pid/log
 sessions/
-*.log
-.DS_Store
 .daemon.pid
 .daemon.log
+
+# build output (none currently — bun runs TS directly)
+dist/
+build/
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# logs
+*.log
+
+# local Claude Code settings (project-specific permissions etc.)
+.claude/settings.local.json
+
+# env
 .env
 .env.local
+.env.*.local

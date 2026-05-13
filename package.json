@@ -1,15 +1,33 @@
 {
-  "name": "foreman",
-  "version": "0.1.0",
-  "description": "Claude Foreman — multi-agent orchestrator with shared web dashboard. You are the owner; foremen dispatch workers and report to a single floor view.",
+  "name": "claude-foreman",
+  "version": "0.2.0",
+  "description": "Multi-agent orchestrator for Claude Code with a shared web dashboard, parallel + dependency-aware worker scheduling, per-worker cost tracking, file conflict detection, and per-worker retry.",
   "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "claude",
+    "claude-code",
+    "claude-agent-sdk",
+    "multi-agent",
+    "orchestrator",
+    "agents",
+    "ai",
+    "llm"
+  ],
+  "homepage": "https://github.com/sifXt/claude-foreman#readme",
+  "bugs": "https://github.com/sifXt/claude-foreman/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sifXt/claude-foreman.git"
+  },
   "bin": {
     "foreman": "./src/cli.tsx"
   },
   "scripts": {
     "start": "bun run src/cli.tsx",
     "daemon": "bun run src/cli.tsx daemon",
-    "dev": "bun --watch run src/cli.tsx"
+    "dev": "bun --watch run src/cli.tsx",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.1.77",

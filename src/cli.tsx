@@ -3,27 +3,39 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promises as fs } from "node:fs";
 import open from "open";
-import { startDaemon, ensureDaemon, daemonIsAlive, DAEMON_URL } from "./daemon.ts";
-import { planTask, synthesize } from "./planner.ts";
+import { startDaemon, ensureDaemon, daemonIsAlive, DAEMON_URL, renderSessionMarkdown } from "./daemon.ts";
+import { planTask, synthesize, validatePlan } from "./planner.ts";
 import { runWorker } from "./worker.ts";
-import type { Worker, WorkerSpec, OrchestratorPlan } from "./types.ts";
+import type { Worker, WorkerSpec, OrchestratorPlan, SessionState } from "./types.ts";
 
 function usage() {
   console.error(`foreman — Claude Foreman, multi-agent orchestrator with shared dashboard
 
 usage:
-  foreman "<task>"                # plan + run + auto-open dashboard
-  foreman daemon                  # start the dashboard daemon (foreground)
-  foreman daemon --inline         # internal: spawned by the CLI in background
-  foreman --plan plan.json        # run a hand-written plan
-  foreman --dry "<task>"          # plan only, print JSON, do not run
-  foreman --status                # show daemon status
+  foreman "<task>"                     plan + run + auto-open dashboard
+  foreman daemon                       start the dashboard daemon (foreground)
+  foreman --plan plan.json             run a hand-written plan
+  foreman --dry "<task>"               plan only, print JSON, do not run
+  foreman --retry <session> <worker>   retry one worker from a prior session
+  foreman --export <session> [out.md]  export a session as markdown
+  foreman --status                     show daemon status
 
 flags:
   --cwd <path>      working directory for workers (default: current)
   --model <name>    model for planner/synthesizer (e.g. opus, sonnet, haiku)
   --no-open         do not auto-open the browser
   --no-web          skip daemon, run with stdout-only output
+
+plan schema (key fields):
+  summary           one-line description
+  workers[]
+    id              unique short id
+    title           short label for the dashboard
+    prompt          self-contained worker prompt
+    model           "haiku" | "sonnet" | "opus" (default sonnet)
+    cwd             optional working dir (defaults to --cwd)
+    dependsOn       optional ids of upstream workers whose results are
+                    injected into this worker's prompt as context
 
 env:
   ANTHROPIC_API_KEY optional. If unset, the SDK falls back to your Claude Code login.
@@ -43,6 +55,8 @@ interface Args {
   web: boolean;
   inline: boolean;
   status: boolean;
+  retry?: { sessionId: string; workerId: string };
+  exportSession?: { sessionId: string; outPath?: string };
 }
 
 function parseArgs(argv: string[]): Args {
@@ -59,10 +73,30 @@ function parseArgs(argv: string[]): Args {
     else if (x === "--no-web") a.web = false;
     else if (x === "--inline") a.inline = true;
     else if (x === "--status") a.status = true;
-    else if (x === "-h" || x === "--help") usage();
+    else if (x === "--retry") {
+      const sid = argv[++i];
+      const wid = argv[++i];
+      if (!sid || !wid) usage();
+      a.retry = { sessionId: sid, workerId: wid };
+    } else if (x === "--export") {
+      const sid = argv[++i];
+      if (!sid) usage();
+      const next = argv[i + 1];
+      const outPath = next && !next.startsWith("--") ? argv[++i] : undefined;
+      a.exportSession = { sessionId: sid, outPath };
+    } else if (x === "-h" || x === "--help") usage();
     else rest.push(x);
   }
-  if (a.cmd !== "daemon" && !a.plan && !a.status && rest.length === 0) usage();
+  if (
+    a.cmd !== "daemon" &&
+    !a.plan &&
+    !a.status &&
+    !a.retry &&
+    !a.exportSession &&
+    rest.length === 0
+  ) {
+    usage();
+  }
   a.task = rest.join(" ");
   return a;
 }
@@ -71,6 +105,7 @@ const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const pidPath = path.join(projectRoot, ".daemon.pid");
 const daemonLogPath = path.join(projectRoot, ".daemon.log");
 const cliScript = path.join(projectRoot, "src", "cli.tsx");
+const sessionsRoot = path.join(projectRoot, "sessions");
 
 async function cmdDaemon(inline: boolean) {
   if (await daemonIsAlive()) {
@@ -102,52 +137,89 @@ function newSessionId() {
   return `s-${stamp}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+async function loadSessionFromDisk(sessionId: string): Promise<SessionState> {
+  const stateFile = path.join(sessionsRoot, sessionId, "state.json");
+  const raw = await fs.readFile(stateFile, "utf8");
+  return JSON.parse(raw) as SessionState;
+}
+
 interface PendingAsk { questionId: string; resolve: (answer: string) => void; }
 
-async function cmdRun(args: Args) {
-  let plan: OrchestratorPlan;
-  if (args.plan) {
-    const raw = await fs.readFile(args.plan, "utf8");
-    plan = JSON.parse(raw);
-  } else {
-    process.stdout.write("planning…\n");
-    plan = await planTask(args.task!, args.cwd, args.model);
-  }
+interface RunPlanOpts {
+  plan: OrchestratorPlan;
+  cwd: string;
+  model?: string;
+  web: boolean;
+  open: boolean;
+  /** existing session to reuse (e.g. for --retry). If omitted, a new one is created. */
+  existingSessionId?: string;
+  /** if reusing a session, only run these worker ids (rest are skipped). */
+  onlyWorkerIds?: Set<string>;
+}
 
-  if (args.dry) {
-    console.log(JSON.stringify(plan, null, 2));
-    return;
-  }
+/**
+ * Run a plan with dependency-aware scheduling.
+ *
+ * A worker starts only when every worker in its `dependsOn` list has finished with
+ * status "done". If an upstream worker fails or is aborted, dependents are marked
+ * "blocked" and skipped (without ever running their prompt).
+ */
+async function runPlan(opts: RunPlanOpts): Promise<void> {
+  const { plan, cwd, model, web, open: openBrowser, existingSessionId, onlyWorkerIds } = opts;
 
-  const sessionId = newSessionId();
-  const sessionDir = path.join(projectRoot, "sessions", sessionId);
+  const sessionId = existingSessionId ?? newSessionId();
+  const sessionDir = path.join(sessionsRoot, sessionId);
   const snapshotsDir = path.join(sessionDir, "snapshots");
   await fs.mkdir(snapshotsDir, { recursive: true });
-  await fs.writeFile(path.join(sessionDir, "plan.json"), JSON.stringify(plan, null, 2));
+  if (!existingSessionId) {
+    await fs.writeFile(path.join(sessionDir, "plan.json"), JSON.stringify(plan, null, 2));
+  }
 
-  const workers: Worker[] = plan.workers.map((w: WorkerSpec) => ({
+  // Build the live worker objects we'll run. If we're reusing a session, only
+  // re-spawn the requested workers; others stay as they were on disk.
+  const allWorkers: Worker[] = plan.workers.map((w: WorkerSpec) => ({
     ...w,
-    cwd: w.cwd ?? args.cwd,
+    cwd: w.cwd ?? cwd,
     status: "pending",
     log: [],
     toolStream: [],
     resolvedModel: w.model ?? "sonnet"
   }));
 
-  if (args.web) {
+  if (web) {
     await ensureDaemon(cliScript, daemonLogPath, pidPath);
-    await fetch(`${DAEMON_URL}/api/sessions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: sessionId,
-        parentGoal: plan.summary || args.task!,
-        cwd: args.cwd,
-        workers
-      })
-    });
+    if (!existingSessionId) {
+      await fetch(`${DAEMON_URL}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: sessionId,
+          parentGoal: plan.summary,
+          cwd,
+          workers: allWorkers
+        })
+      });
+    } else {
+      // reset the worker(s) we're about to re-run so the dashboard shows "pending"
+      for (const w of allWorkers) {
+        if (onlyWorkerIds?.has(w.id)) {
+          await fetch(`${DAEMON_URL}/api/sessions/${sessionId}/worker/${w.id}/status`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              status: "pending",
+              startedAt: null,
+              finishedAt: null,
+              error: null,
+              result: null,
+              usage: null
+            })
+          });
+        }
+      }
+    }
 
-    if (args.open) {
+    if (openBrowser) {
       try { await open(process.env.FOREMAN_DASHBOARD ?? DAEMON_URL); } catch {}
     }
     console.log(`floor view: ${DAEMON_URL}  (session ${sessionId})`);
@@ -155,23 +227,19 @@ async function cmdRun(args: Args) {
 
   // ---- channels ----
   const pendingAsks = new Map<string, PendingAsk>();
-  // workerId -> set of inject callbacks
   const injectListeners = new Map<string, Set<(text: string) => void>>();
   const subscribeInjects = (workerId: string, cb: (text: string) => void) => {
     if (!injectListeners.has(workerId)) injectListeners.set(workerId, new Set());
     injectListeners.get(workerId)!.add(cb);
-    return () => {
-      injectListeners.get(workerId)?.delete(cb);
-    };
+    return () => { injectListeners.get(workerId)?.delete(cb); };
   };
 
   const sessionAbort = new AbortController();
   const workerAborts = new Map<string, AbortController>();
-  for (const w of workers) workerAborts.set(w.id, new AbortController());
+  for (const w of allWorkers) workerAborts.set(w.id, new AbortController());
 
   let sseAbort: AbortController | null = null;
-
-  if (args.web) {
+  if (web) {
     sseAbort = new AbortController();
     (async () => {
       try {
@@ -193,10 +261,7 @@ async function cmdRun(args: Args) {
               const ev = JSON.parse(line.slice(6));
               if (ev.type === "answer") {
                 const pending = pendingAsks.get(ev.questionId);
-                if (pending) {
-                  pending.resolve(ev.answer);
-                  pendingAsks.delete(ev.questionId);
-                }
+                if (pending) { pending.resolve(ev.answer); pendingAsks.delete(ev.questionId); }
               } else if (ev.type === "inject") {
                 const cbs = injectListeners.get(ev.workerId);
                 cbs?.forEach((cb) => cb(ev.message));
@@ -216,7 +281,7 @@ async function cmdRun(args: Args) {
   }
 
   const askUser = async (workerId: string, question: string): Promise<string> => {
-    if (!args.web) {
+    if (!web) {
       process.stdout.write(`\n[${workerId}] ${question}\n→ `);
       return new Promise((resolve) => {
         process.stdin.once("data", (b) => resolve(b.toString().trim()));
@@ -233,51 +298,159 @@ async function cmdRun(args: Args) {
     });
   };
 
-  const results = await Promise.allSettled(
-    workers.map((w) => {
-      const ac = workerAborts.get(w.id)!;
-      // chain session-wide abort onto each worker
-      sessionAbort.signal.addEventListener("abort", () => ac.abort(), { once: true });
-      return runWorker(
-        {
-          worker: w,
-          sessionId,
-          parentGoal: plan.summary || args.task!,
-          sessionSnapshotsDir: snapshotsDir,
-          subscribeInjects,
-          abortSignal: ac.signal
-        },
-        { ask: askUser }
-      );
-    })
-  );
+  // ---- topological scheduler ----
+  type Status = "pending" | "running" | "done" | "failed" | "blocked" | "skipped";
+  const workerStatus = new Map<string, Status>();
+  const workerResults = new Map<string, { title: string; result: string }>();
+  const settled = new Map<string, { ok: boolean; value?: string; error?: unknown }>();
 
-  const reports = workers.map((w, i) => {
-    const r = results[i];
-    if (r.status === "fulfilled") {
-      return { id: w.id, title: w.title, status: "done", result: r.value };
+  for (const w of allWorkers) {
+    if (onlyWorkerIds && !onlyWorkerIds.has(w.id)) {
+      // Skip this worker — assume it has previously completed; check disk if needed
+      workerStatus.set(w.id, "skipped");
+    } else {
+      workerStatus.set(w.id, "pending");
     }
-    return {
-      id: w.id, title: w.title, status: "failed",
-      error: r.reason instanceof Error ? r.reason.message : String(r.reason)
+  }
+
+  // For retry: pre-load previously completed workers' results from disk so
+  // dependents can still receive their context.
+  if (existingSessionId) {
+    try {
+      const persisted = await loadSessionFromDisk(existingSessionId);
+      for (const pw of persisted.workers) {
+        if (pw.status === "done" && pw.result) {
+          workerResults.set(pw.id, { title: pw.title, result: pw.result });
+        }
+      }
+    } catch {}
+  }
+
+  const propagateBlocked = () => {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const w of allWorkers) {
+        if (workerStatus.get(w.id) !== "pending") continue;
+        for (const dep of w.dependsOn ?? []) {
+          const s = workerStatus.get(dep);
+          if (s === "failed" || s === "blocked") {
+            workerStatus.set(w.id, "blocked");
+            settled.set(w.id, { ok: false, error: new Error(`blocked: upstream "${dep}" did not complete`) });
+            if (web) {
+              fetch(`${DAEMON_URL}/api/sessions/${sessionId}/worker/${w.id}/status`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ status: "blocked", error: `upstream "${dep}" did not complete` })
+              }).catch(() => {});
+            }
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  const canRun = (w: Worker) => {
+    for (const dep of w.dependsOn ?? []) {
+      const s = workerStatus.get(dep);
+      if (s !== "done" && s !== "skipped") return false;
+    }
+    return true;
+  };
+
+  const launchWorker = (w: Worker): Promise<void> => {
+    workerStatus.set(w.id, "running");
+    const ac = workerAborts.get(w.id)!;
+    sessionAbort.signal.addEventListener("abort", () => ac.abort(), { once: true });
+    const upstreamResults = new Map<string, { title: string; result: string }>();
+    for (const dep of w.dependsOn ?? []) {
+      const r = workerResults.get(dep);
+      if (r) upstreamResults.set(dep, r);
+    }
+    return runWorker(
+      {
+        worker: w,
+        sessionId,
+        parentGoal: plan.summary,
+        sessionSnapshotsDir: snapshotsDir,
+        subscribeInjects,
+        abortSignal: ac.signal,
+        upstreamResults
+      },
+      { ask: askUser }
+    ).then(
+      (result) => {
+        workerStatus.set(w.id, "done");
+        workerResults.set(w.id, { title: w.title, result });
+        settled.set(w.id, { ok: true, value: result });
+      },
+      (err) => {
+        workerStatus.set(w.id, "failed");
+        settled.set(w.id, { ok: false, error: err });
+        propagateBlocked();
+      }
+    );
+  };
+
+  // Drive the scheduler: keep launching workers whose deps are met, until everything is settled.
+  propagateBlocked();
+  await new Promise<void>((resolveAll) => {
+    const inFlight = new Set<string>();
+    const tick = () => {
+      for (const w of allWorkers) {
+        if (workerStatus.get(w.id) !== "pending") continue;
+        if (inFlight.has(w.id)) continue;
+        if (canRun(w)) {
+          inFlight.add(w.id);
+          launchWorker(w).finally(() => {
+            inFlight.delete(w.id);
+            if (allWorkers.every((x) => workerStatus.get(x.id) !== "pending" && workerStatus.get(x.id) !== "running")) {
+              resolveAll();
+            } else {
+              tick();
+            }
+          });
+        }
+      }
+      if (allWorkers.every((x) => workerStatus.get(x.id) !== "pending" && workerStatus.get(x.id) !== "running")) {
+        resolveAll();
+      }
     };
+    tick();
   });
 
-  const allOk = results.every((r) => r.status === "fulfilled");
+  // ---- synthesis ----
+  const reports = allWorkers
+    .filter((w) => workerStatus.get(w.id) !== "skipped")
+    .map((w) => {
+      const s = settled.get(w.id);
+      const status = workerStatus.get(w.id) ?? "pending";
+      if (s?.ok) return { id: w.id, title: w.title, status: "done", result: s.value };
+      return {
+        id: w.id, title: w.title, status,
+        error: s?.error instanceof Error ? s.error.message : String(s?.error ?? "(no error)")
+      };
+    });
+
+  const allOk = reports.every((r) => r.status === "done");
   const wasAborted = sessionAbort.signal.aborted;
   let finalSummary = "";
   if (wasAborted) {
     finalSummary = "Session aborted by owner. Partial worker reports above.";
+  } else if (reports.length === 0) {
+    finalSummary = "Nothing to synthesize.";
   } else {
     try {
-      finalSummary = await synthesize(plan.summary || args.task!, reports, args.cwd, args.model);
+      finalSummary = await synthesize(plan.summary, reports, cwd, model);
     } catch (err) {
       finalSummary = `synthesis failed: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
   await fs.writeFile(path.join(sessionDir, "summary.md"), finalSummary);
 
-  if (args.web) {
+  if (web) {
     await fetch(`${DAEMON_URL}/api/sessions/${sessionId}/finish`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -290,15 +463,75 @@ async function cmdRun(args: Args) {
 
   console.log("\n=== final summary ===\n" + finalSummary);
   console.log(`\nsession: ${sessionDir}`);
-  if (args.web) console.log(`floor view: ${DAEMON_URL}`);
+  if (web) console.log(`floor view: ${DAEMON_URL}`);
 
   sseAbort?.abort();
+}
+
+async function cmdRun(args: Args) {
+  let plan: OrchestratorPlan;
+  if (args.plan) {
+    const raw = await fs.readFile(args.plan, "utf8");
+    plan = validatePlan(JSON.parse(raw));
+  } else {
+    process.stdout.write("planning…\n");
+    plan = await planTask(args.task!, args.cwd, args.model);
+  }
+
+  if (args.dry) {
+    console.log(JSON.stringify(plan, null, 2));
+    return;
+  }
+
+  await runPlan({
+    plan,
+    cwd: args.cwd,
+    model: args.model,
+    web: args.web,
+    open: args.open
+  });
+}
+
+async function cmdRetry(args: Args) {
+  const { sessionId, workerId } = args.retry!;
+  const session = await loadSessionFromDisk(sessionId);
+  const planPath = path.join(sessionsRoot, sessionId, "plan.json");
+  const planRaw = await fs.readFile(planPath, "utf8");
+  const plan = validatePlan(JSON.parse(planRaw));
+  if (!plan.workers.some((w) => w.id === workerId)) {
+    console.error(`worker "${workerId}" not in plan`);
+    process.exit(1);
+  }
+  console.log(`retrying worker ${workerId} in session ${sessionId}…`);
+  await runPlan({
+    plan,
+    cwd: session.cwd,
+    model: args.model,
+    web: args.web,
+    open: false, // dashboard likely already open
+    existingSessionId: sessionId,
+    onlyWorkerIds: new Set([workerId])
+  });
+}
+
+async function cmdExport(args: Args) {
+  const { sessionId, outPath } = args.exportSession!;
+  const session = await loadSessionFromDisk(sessionId);
+  const md = renderSessionMarkdown(session);
+  if (outPath) {
+    await fs.writeFile(outPath, md);
+    console.log(`wrote ${outPath}`);
+  } else {
+    process.stdout.write(md);
+  }
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.cmd === "daemon") return cmdDaemon(args.inline);
   if (args.status) return cmdStatus();
+  if (args.retry) return cmdRetry(args);
+  if (args.exportSession) return cmdExport(args);
   return cmdRun(args);
 }
 

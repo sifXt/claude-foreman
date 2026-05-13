@@ -63,6 +63,29 @@ async function persistSession(session: SessionState): Promise<void> {
   } catch {}
 }
 
+/**
+ * Debounced persistence — coalesces rapid writes (every log line, every status patch)
+ * into at most one disk write per session per ~500ms. Keeps daemon responsive under load.
+ */
+const persistTimers = new Map<string, NodeJS.Timeout>();
+function schedulePersist(session: SessionState, delayMs = 500): void {
+  const existing = persistTimers.get(session.id);
+  if (existing) clearTimeout(existing);
+  const t = setTimeout(() => {
+    persistTimers.delete(session.id);
+    persistSession(session).catch(() => {});
+  }, delayMs);
+  persistTimers.set(session.id, t);
+}
+function flushPersist(session: SessionState): Promise<void> {
+  const existing = persistTimers.get(session.id);
+  if (existing) {
+    clearTimeout(existing);
+    persistTimers.delete(session.id);
+  }
+  return persistSession(session);
+}
+
 async function loadPersistedSessions(): Promise<SessionState[]> {
   try {
     const entries = await fs.readdir(SESSIONS_ROOT, { withFileTypes: true });
@@ -89,6 +112,91 @@ async function loadPersistedSessions(): Promise<SessionState[]> {
   } catch {
     return [];
   }
+}
+
+function fmtCost(usd: number | undefined): string {
+  if (!usd || !Number.isFinite(usd)) return "—";
+  return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(3)}`;
+}
+
+function fmtTokens(n: number | undefined): string {
+  if (!n) return "0";
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1_000_000).toFixed(2)}M`;
+}
+
+/** Render a session as a self-contained markdown report. */
+export function renderSessionMarkdown(session: SessionState): string {
+  const lines: string[] = [];
+  lines.push(`# ${session.parentGoal || session.id}`);
+  lines.push("");
+  lines.push(`- **Session:** \`${session.id}\``);
+  lines.push(`- **Status:** ${session.status}`);
+  lines.push(`- **Working directory:** \`${session.cwd}\``);
+  lines.push(`- **Started:** ${new Date(session.startedAt).toISOString()}`);
+  if (session.finishedAt) {
+    lines.push(`- **Finished:** ${new Date(session.finishedAt).toISOString()}`);
+    lines.push(`- **Duration:** ${Math.round((session.finishedAt - session.startedAt) / 1000)}s`);
+  }
+  const totalCost = session.workers.reduce((n, w) => n + (w.usage?.costUsd ?? 0), 0);
+  const totalIn = session.workers.reduce((n, w) => n + (w.usage?.inputTokens ?? 0), 0);
+  const totalOut = session.workers.reduce((n, w) => n + (w.usage?.outputTokens ?? 0), 0);
+  if (totalCost > 0) {
+    lines.push(`- **Total cost:** ${fmtCost(totalCost)} (${fmtTokens(totalIn)} in / ${fmtTokens(totalOut)} out)`);
+  }
+  lines.push("");
+
+  if (session.finalSummary) {
+    lines.push("## Final summary");
+    lines.push("");
+    lines.push(session.finalSummary);
+    lines.push("");
+  }
+
+  lines.push("## Workers");
+  lines.push("");
+  for (const w of session.workers) {
+    lines.push(`### ${w.id} — ${w.title}`);
+    const meta: string[] = [];
+    meta.push(`status: \`${w.status}\``);
+    if (w.resolvedModel) meta.push(`model: \`${w.resolvedModel}\``);
+    if (w.dependsOn?.length) meta.push(`depends on: ${w.dependsOn.map((d) => `\`${d}\``).join(", ")}`);
+    if (w.usage) meta.push(`cost: ${fmtCost(w.usage.costUsd)} (${fmtTokens(w.usage.inputTokens)}↑ / ${fmtTokens(w.usage.outputTokens)}↓)`);
+    if (w.startedAt && w.finishedAt) meta.push(`took: ${Math.round((w.finishedAt - w.startedAt) / 1000)}s`);
+    lines.push(meta.join(" · "));
+    lines.push("");
+    lines.push("**Prompt:**");
+    lines.push("");
+    lines.push("```");
+    lines.push(w.prompt);
+    lines.push("```");
+    lines.push("");
+    if (w.result) {
+      lines.push("**Report:**");
+      lines.push("");
+      lines.push(w.result);
+      lines.push("");
+    }
+    if (w.error) {
+      lines.push("**Error:** " + w.error);
+      lines.push("");
+    }
+  }
+
+  const files = (session.files ?? []).filter((f) => !f.reverted);
+  if (files.length > 0) {
+    lines.push("## Files changed");
+    lines.push("");
+    lines.push("| File | +adds | -dels | Workers | Conflict |");
+    lines.push("|------|-------|-------|---------|----------|");
+    for (const f of files) {
+      lines.push(`| \`${f.path}\` | +${f.additions} | -${f.deletions} | ${(f.workers ?? []).join(", ")} | ${f.conflict ? "⚠ yes" : ""} |`);
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
 }
 
 async function filesAreEqual(a: string, b: string): Promise<boolean> {
@@ -159,6 +267,8 @@ export function startDaemon(): Promise<void> {
       const session = state.sessions.get(req.params.id);
       if (!session) return res.status(404).end();
       state.sessions.delete(req.params.id);
+      const existing = persistTimers.get(req.params.id);
+      if (existing) { clearTimeout(existing); persistTimers.delete(req.params.id); }
       broadcastToBrowsers(state, { type: "session_removed", sessionId: req.params.id });
       try {
         await fs.rm(path.join(SESSIONS_ROOT, req.params.id), { recursive: true, force: true });
@@ -194,7 +304,7 @@ export function startDaemon(): Promise<void> {
         files: []
       };
       state.sessions.set(id, session);
-      await persistSession(session);
+      await flushPersist(session);
       broadcastToBrowsers(state, { type: "session_created", session });
       res.json({ ok: true });
     });
@@ -279,7 +389,7 @@ export function startDaemon(): Promise<void> {
         patch: broadcastPatch
       });
       appendEvent(session.id, { type: "worker_updated", workerId: worker.id, patch });
-      await persistSession(session);
+      schedulePersist(session);
       res.json({ ok: true });
     });
 
@@ -387,9 +497,11 @@ export function startDaemon(): Promise<void> {
         entry.additions = stat.additions;
         entry.deletions = stat.deletions;
       } catch {}
+      // conflict = 2+ distinct workers wrote this file
+      entry.conflict = (entry.workers?.length ?? 0) >= 2;
       broadcastToBrowsers(state, { type: "file_changed", sessionId: session.id, file: entry });
       appendEvent(session.id, { type: "file_changed", file: entry });
-      await persistSession(session);
+      schedulePersist(session);
       res.json({ ok: true });
     });
 
@@ -407,7 +519,7 @@ export function startDaemon(): Promise<void> {
         } catch {}
         broadcastToBrowsers(state, { type: "file_changed", sessionId: session.id, file: f });
       }
-      await persistSession(session);
+      schedulePersist(session);
       res.json({ ok: true });
     });
 
@@ -445,7 +557,7 @@ export function startDaemon(): Promise<void> {
           // best effort
         }
       }
-      await persistSession(session);
+      schedulePersist(session);
       res.json({ ok: true, restored });
     });
 
@@ -462,8 +574,34 @@ export function startDaemon(): Promise<void> {
         sessionId: session.id,
         patch: { finalSummary, status, finishedAt: session.finishedAt }
       });
-      await persistSession(session);
+      await flushPersist(session);
       res.json({ ok: true });
+    });
+
+    // ---- retry a single worker (spawns a fresh foreman CLI process) ----
+    app.post("/api/sessions/:id/worker/:wid/retry", async (req, res) => {
+      const session = state.sessions.get(req.params.id);
+      if (!session) return res.status(404).end();
+      const worker = session.workers.find((w) => w.id === req.params.wid);
+      if (!worker) return res.status(404).end();
+      const cliPath = path.join(projectRoot, "src", "cli.tsx");
+      const child = spawn("bun", ["run", cliPath, "--retry", session.id, worker.id], {
+        detached: true,
+        stdio: "ignore",
+        env: process.env
+      });
+      child.unref();
+      res.json({ ok: true, pid: child.pid });
+    });
+
+    // ---- export session as markdown ----
+    app.get("/api/sessions/:id/export", async (req, res) => {
+      const session = state.sessions.get(req.params.id);
+      if (!session) return res.status(404).end();
+      const md = renderSessionMarkdown(session);
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${session.id}.md"`);
+      res.send(md);
     });
 
     // ---- shutdown the daemon (called by Exit button) ----
